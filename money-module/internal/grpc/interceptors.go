@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -92,4 +93,52 @@ func firstValue(md metadata.MD, key string) string {
 		return values[0]
 	}
 	return ""
+}
+
+// TrafficSummaryInterceptor counts handled RPCs with lock-free atomics and
+// logs a single summary line every interval whenever traffic occurred.
+func TrafficSummaryInterceptor(ctx context.Context, logger *slog.Logger, interval time.Duration) grpc.UnaryServerInterceptor {
+	var total, okCount, errCount atomic.Int64
+
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		var lastTotal, lastOK, lastErr int64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				curTotal := total.Load()
+				curOK := okCount.Load()
+				curErr := errCount.Load()
+				deltaTotal := curTotal - lastTotal
+				if deltaTotal > 0 {
+					logger.Info("rpc traffic summary",
+						"window_rpcs", deltaTotal,
+						"window_ok", curOK-lastOK,
+						"window_errors", curErr-lastErr,
+						"total_rpcs", curTotal,
+					)
+					lastTotal, lastOK, lastErr = curTotal, curOK, curErr
+				}
+			}
+		}
+	}()
+
+	return func(
+		reqCtx context.Context,
+		req any,
+		info *grpc.UnaryServerInfo,
+		handler grpc.UnaryHandler,
+	) (any, error) {
+		resp, err := handler(reqCtx, req)
+		total.Add(1)
+		if err != nil {
+			errCount.Add(1)
+		} else {
+			okCount.Add(1)
+		}
+		return resp, err
+	}
 }

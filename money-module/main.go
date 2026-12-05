@@ -101,6 +101,7 @@ func main() {
 	}
 
 	if upstream := strings.TrimSpace(os.Getenv("MM_UPSTREAM_TLS_ADDR")); upstream != "" {
+		logger.Info("starting money_module", "mode", "tls-proxy", "port", port, "upstream", upstream)
 		sigCtx, stop := signal.NotifyContext(ctx.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 		if err := proxy.ServeTLS(sigCtx, ":"+port, upstream, logger); err != nil {
@@ -109,11 +110,16 @@ func main() {
 		return
 	}
 
+	logger.Info("starting money_module", "mode", "local", "port", port)
+	summaryCtx, cancelSummary := ctx.WithCancel(ctx.Background())
+	defer cancelSummary()
+
 	// RecoveryInterceptor is outermost so a panic in any handler (or in the
 	// logging/metadata interceptor) becomes an INTERNAL error for that one
 	// request instead of crashing the whole process.
 	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
 		handlers.RecoveryInterceptor(logger),
+		handlers.TrafficSummaryInterceptor(summaryCtx, logger, 10*time.Second),
 		handlers.UnaryInterceptor(logger),
 	))
 

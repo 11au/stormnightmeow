@@ -93,7 +93,11 @@ fi
 echo "Waiting for money_module gRPC server on port ${MM_PORT}..."
 for i in $(seq 1 30); do
   if (echo >/dev/tcp/127.0.0.1/"${MM_PORT}") >/dev/null 2>&1; then
-    echo "money_module is up and listening on port ${MM_PORT}."
+    echo "money_module is up and listening on port ${MM_PORT} (mode=$([ -n "${UPSTREAM_TLS_ADDR}" ] && echo tls-proxy || echo local))."
+    sleep 2
+    echo "--- money_module startup logs ---"
+    docker compose -f "${COMPOSE_FILE}" logs --tail=25 money_module
+    echo "---------------------------------"
     echo "Logs: docker compose -f ${COMPOSE_FILE} logs -f money_module"
     exit 0
   fi
