@@ -127,8 +127,13 @@ func buildHandler(
 	// caches. Postgres stays the source of truth. The account cache is shared
 	// so bank-details authorization reads from it too. The encrypted bank_details
 	// row itself is never cached: every read must be audited.
-	accountStore := service.NewCachedAccountStore(db.New(dbPool), service.DefaultAccountCacheEntries)
 	societies := service.NewCachedSocietyStore(store, service.DefaultSocietyCacheEntries)
+	societyIndex, _ := societies.(service.SocietyAccountIndex)
+	accountStore := service.NewCachedAccountStoreWithSocietyIndex(
+		db.New(dbPool),
+		service.DefaultAccountCacheEntries,
+		societyIndex,
+	)
 	moneyModule := &service.MoneyModuleService{
 		Tb:        tbClient,
 		Pg:        dbPool,

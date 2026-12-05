@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
@@ -173,6 +174,98 @@ func TestPanickingLoadReleasesWaiters(t *testing.T) {
 		t.Fatalf("waiter got %v, want ErrLoadPanicked", err)
 	}
 	if v, err := m.GetOrLoad("k", func() (int, error) { return 5, nil }); err != nil || v != 5 {
+		t.Fatalf("cache unusable after panic: %d, %v", v, err)
+	}
+}
+
+func TestGetOrLoadContext_LeaderCancelDoesNotPoisonWaiter(t *testing.T) {
+	m := New[string, int](10)
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErr := make(chan error, 1)
+	go func() {
+		_, err := m.GetOrLoadContext(leaderCtx, "k", func(loadCtx context.Context) (int, error) {
+			close(started)
+			<-release
+			if err := loadCtx.Err(); err != nil {
+				return 0, err
+			}
+			return 42, nil
+		})
+		leaderErr <- err
+	}()
+
+	<-started
+
+	waiterRes := make(chan int, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		v, err := m.GetOrLoadContext(context.Background(), "k", func(context.Context) (int, error) {
+			t.Error("waiter should share in-flight load, not start a new one")
+			return 0, nil
+		})
+		waiterRes <- v
+		waiterErr <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Cancel the leader while the DB load is still running.
+	cancelLeader()
+	if err := <-leaderErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader got %v, want context.Canceled", err)
+	}
+
+	// Complete the shared load: waiter must succeed and populate the cache.
+	close(release)
+	if err := <-waiterErr; err != nil {
+		t.Fatalf("waiter got unexpected error: %v", err)
+	}
+	if v := <-waiterRes; v != 42 {
+		t.Fatalf("waiter got %d, want 42", v)
+	}
+	if v, ok := m.Get("k"); !ok || v != 42 {
+		t.Fatalf("cache entry = (%d, %v), want (42, true)", v, ok)
+	}
+}
+
+func TestGetOrLoadContext_CanceledWaiterExitsImmediately(t *testing.T) {
+	m := New[string, int](10)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+
+	go func() {
+		_, _ = m.GetOrLoadContext(context.Background(), "k", func(context.Context) (int, error) {
+			close(started)
+			<-release
+			return 1, nil
+		})
+	}()
+	<-started
+
+	waiterCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err := m.GetOrLoadContext(waiterCtx, "k", func(context.Context) (int, error) {
+		return 0, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waiter got %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func TestGetOrLoadContext_PanickingLoadReturnsErrLoadPanicked(t *testing.T) {
+	m := New[string, int](10)
+	_, err := m.GetOrLoadContext(context.Background(), "k", func(context.Context) (int, error) {
+		panic("boom")
+	})
+	if !errors.Is(err, ErrLoadPanicked) {
+		t.Fatalf("got %v, want ErrLoadPanicked", err)
+	}
+	if v, err := m.GetOrLoadContext(context.Background(), "k", func(context.Context) (int, error) {
+		return 9, nil
+	}); err != nil || v != 9 {
 		t.Fatalf("cache unusable after panic: %d, %v", v, err)
 	}
 }

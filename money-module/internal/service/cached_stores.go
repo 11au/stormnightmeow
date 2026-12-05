@@ -30,18 +30,38 @@ const (
 // topology). Running several replicas would need cross-process
 // invalidation before enabling them.
 
+// SocietyAccountIndex keeps cached society -> account ID listings in sync when
+// accounts are created.
+type SocietyAccountIndex interface {
+	AddSocietyAccount(societyID, accountID [16]byte)
+	InvalidateSocietyAccounts(societyID [16]byte)
+}
+
 // cachedAccountStore caches account metadata, which every payment reads 2-4
 // times but which only changes on create and archive.
 type cachedAccountStore struct {
-	inner    AccountStore
-	accounts *cache.Map[[16]byte, db.Account]
+	inner        AccountStore
+	accounts     *cache.Map[[16]byte, db.Account]
+	societyIndex SocietyAccountIndex
 }
 
 // NewCachedAccountStore wraps inner with an in-process write-through cache.
 func NewCachedAccountStore(inner AccountStore, maxEntries int) AccountStore {
+	return NewCachedAccountStoreWithSocietyIndex(inner, maxEntries, nil)
+}
+
+// NewCachedAccountStoreWithSocietyIndex wraps inner with a write-through
+// account cache and keeps index in sync when society-owned accounts are
+// created.
+func NewCachedAccountStoreWithSocietyIndex(
+	inner AccountStore,
+	maxEntries int,
+	index SocietyAccountIndex,
+) AccountStore {
 	return &cachedAccountStore{
-		inner:    inner,
-		accounts: cache.New[[16]byte, db.Account](maxEntries),
+		inner:        inner,
+		accounts:     cache.New[[16]byte, db.Account](maxEntries),
+		societyIndex: index,
 	}
 }
 
@@ -49,6 +69,9 @@ func (s *cachedAccountStore) CreateAccount(ctx context.Context, arg db.CreateAcc
 	if err := s.inner.CreateAccount(ctx, arg); err != nil {
 		// The insert may or may not have landed; let the next read decide.
 		s.accounts.Delete(arg.ID.Bytes)
+		if arg.SocietyID.Valid && s.societyIndex != nil {
+			s.societyIndex.InvalidateSocietyAccounts(arg.SocietyID.Bytes)
+		}
 		return err
 	}
 	s.accounts.Set(arg.ID.Bytes, db.Account{
@@ -59,6 +82,9 @@ func (s *cachedAccountStore) CreateAccount(ctx context.Context, arg db.CreateAcc
 		OwnerID:     arg.OwnerID,
 		SocietyID:   arg.SocietyID,
 	})
+	if arg.SocietyID.Valid && s.societyIndex != nil {
+		s.societyIndex.AddSocietyAccount(arg.SocietyID.Bytes, arg.ID.Bytes)
+	}
 	return nil
 }
 
@@ -68,8 +94,8 @@ func (s *cachedAccountStore) ReadAccount(ctx context.Context, id pgtype.UUID) (d
 	if !id.Valid {
 		return s.inner.ReadAccount(ctx, id)
 	}
-	return s.accounts.GetOrLoad(id.Bytes, func() (db.Account, error) {
-		return s.inner.ReadAccount(ctx, id)
+	return s.accounts.GetOrLoadContext(ctx, id.Bytes, func(loadCtx context.Context) (db.Account, error) {
+		return s.inner.ReadAccount(loadCtx, id)
 	})
 }
 
@@ -87,20 +113,22 @@ func (s *cachedAccountStore) ArchiveAccount(ctx context.Context, id pgtype.UUID)
 	return nil
 }
 
-// cachedSocietyStore caches society rows, read by every wallet creation
-// and society route but written only on create and archive.
+// cachedSocietyStore caches society rows and society -> account ID listings,
+// read on wallet creation and society routes and written only on create and
+// archive.
 type cachedSocietyStore struct {
 	SocietyStore
-	societies *cache.Map[[16]byte, repository.Society]
+	societies  *cache.Map[[16]byte, repository.Society]
+	accountIDs *cache.Map[[16]byte, [][16]byte]
 }
 
 // NewCachedSocietyStore wraps inner with an in-process write-through cache.
-// Audit writes, account listings and bank-detail purges pass straight
-// through.
+// Audit writes and bank-detail purges pass straight through.
 func NewCachedSocietyStore(inner SocietyStore, maxEntries int) SocietyStore {
 	return &cachedSocietyStore{
 		SocietyStore: inner,
 		societies:    cache.New[[16]byte, repository.Society](maxEntries),
+		accountIDs:   cache.New[[16]byte, [][16]byte](maxEntries),
 	}
 }
 
@@ -113,13 +141,38 @@ func (s *cachedSocietyStore) CreateSociety(
 		return err
 	}
 	s.societies.Set(soc.ID, soc)
+	s.accountIDs.Set(soc.ID, nil)
 	return nil
 }
 
 func (s *cachedSocietyStore) GetSociety(ctx context.Context, id [16]byte) (repository.Society, error) {
-	return s.societies.GetOrLoad(id, func() (repository.Society, error) {
-		return s.SocietyStore.GetSociety(ctx, id)
+	return s.societies.GetOrLoadContext(ctx, id, func(loadCtx context.Context) (repository.Society, error) {
+		return s.SocietyStore.GetSociety(loadCtx, id)
 	})
+}
+
+func (s *cachedSocietyStore) ListSocietyAccountIDs(ctx context.Context, id [16]byte) ([][16]byte, error) {
+	return s.accountIDs.GetOrLoadContext(ctx, id, func(loadCtx context.Context) ([][16]byte, error) {
+		return s.SocietyStore.ListSocietyAccountIDs(loadCtx, id)
+	})
+}
+
+func (s *cachedSocietyStore) AddSocietyAccount(societyID, accountID [16]byte) {
+	s.accountIDs.Update(societyID, func(ids [][16]byte) [][16]byte {
+		for _, existing := range ids {
+			if existing == accountID {
+				return ids
+			}
+		}
+		next := make([][16]byte, len(ids)+1)
+		copy(next, ids)
+		next[len(ids)] = accountID
+		return next
+	})
+}
+
+func (s *cachedSocietyStore) InvalidateSocietyAccounts(societyID [16]byte) {
+	s.accountIDs.Delete(societyID)
 }
 
 func (s *cachedSocietyStore) ArchiveSociety(

@@ -164,7 +164,7 @@ func retryStartup(
 }
 
 func openPostgresPool(ctx context.Context, dbURL string) (*pgxpool.Pool, error) {
-	maxConns := int32(8)
+	maxConns := int32(16)
 	if raw := strings.TrimSpace(os.Getenv("MM_PG_MAX_CONNS")); raw != "" {
 		n, err := strconv.ParseInt(raw, 10, 32)
 		if err != nil || n < 1 {

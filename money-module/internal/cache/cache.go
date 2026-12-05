@@ -13,9 +13,15 @@
 package cache
 
 import (
+	"context"
 	"errors"
 	"sync"
+	"time"
 )
+
+// DefaultLoadTimeout bounds a detached singleflight load so a hung backend
+// cannot pin a loader goroutine forever.
+const DefaultLoadTimeout = 5 * time.Second
 
 // ErrLoadPanicked is returned to callers that were waiting on a load whose
 // function panicked.
@@ -103,6 +109,73 @@ func (m *Map[K, V]) GetOrLoad(key K, fn func() (V, error)) (V, error) {
 	l.val, l.err = fn()
 	completed = true
 	return l.val, l.err
+}
+
+// GetOrLoadContext returns the cached value or runs fn to load it. Concurrent
+// misses for the same key share one call to fn. The shared load runs with a
+// detached, bounded context so one caller's tight deadline or cancellation
+// never fails other waiters, while each caller stops waiting as soon as its
+// own ctx is done.
+func (m *Map[K, V]) GetOrLoadContext(
+	ctx context.Context,
+	key K,
+	fn func(context.Context) (V, error),
+) (V, error) {
+	if v, ok := m.Get(key); ok {
+		return v, nil
+	}
+	if err := ctx.Err(); err != nil {
+		var zero V
+		return zero, err
+	}
+
+	m.mu.Lock()
+	if v, ok := m.entries[key]; ok {
+		m.mu.Unlock()
+		return v, nil
+	}
+	if inFlight, ok := m.loads[key]; ok {
+		m.mu.Unlock()
+		select {
+		case <-inFlight.done:
+			return inFlight.val, inFlight.err
+		case <-ctx.Done():
+			var zero V
+			return zero, ctx.Err()
+		}
+	}
+	l := &load[V]{done: make(chan struct{})}
+	m.loads[key] = l
+	m.mu.Unlock()
+
+	go func() {
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultLoadTimeout)
+		defer cancel()
+
+		completed := false
+		defer func() {
+			if r := recover(); r != nil {
+				l.err = ErrLoadPanicked
+			}
+			m.mu.Lock()
+			delete(m.loads, key)
+			if completed && l.err == nil && !l.stale {
+				m.store(key, l.val)
+			}
+			m.mu.Unlock()
+			close(l.done)
+		}()
+		l.val, l.err = fn(loadCtx)
+		completed = true
+	}()
+
+	select {
+	case <-l.done:
+		return l.val, l.err
+	case <-ctx.Done():
+		var zero V
+		return zero, ctx.Err()
+	}
 }
 
 // Set stores value for key after a successful database write.

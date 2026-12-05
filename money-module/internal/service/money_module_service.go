@@ -172,18 +172,11 @@ func (MMS MoneyModuleService) CreateWallet(
 	}
 
 	id := MMS.newID()
-	err = MMS.queries().CreateAccount(ctx, db.CreateAccountParams{
-		ID:          pgtype.UUID{Bytes: id, Valid: true},
-		AccountType: db.NullAccountType{AccountType: dbType, Valid: true},
-		AccountName: name,
-		OwnerType:   ownerType,
-		OwnerID:     pgtype.UUID{Bytes: w.OwnerID, Valid: true},
-		SocietyID:   pgtype.UUID{Bytes: w.SocietyID, Valid: w.HasSociety},
-	})
-	if err != nil {
-		return WalletDetails{}, fmt.Errorf("create wallet metadata: %w", err)
-	}
-
+	// Create the TigerBeetle ledger account before inserting metadata into
+	// Postgres: if TigerBeetle fails, Postgres and the account cache never
+	// retain a ghost account that would cause postgres/tigerbeetle desync on
+	// subsequent transfers.
+	//
 	// User accounts and budgets are credit-normal (balance = credits - debits).
 	// Setting DebitsMustNotExceedCredits guarantees TigerBeetle rejects any transfer
 	// that would push the balance below 0 (world/liquidity pool accounts use Flags: 0).
@@ -202,6 +195,18 @@ func (MMS MoneyModuleService) CreateWallet(
 				"create wallet ledger account: %s", res.Status.String(),
 			)
 		}
+	}
+
+	err = MMS.queries().CreateAccount(ctx, db.CreateAccountParams{
+		ID:          pgtype.UUID{Bytes: id, Valid: true},
+		AccountType: db.NullAccountType{AccountType: dbType, Valid: true},
+		AccountName: name,
+		OwnerType:   ownerType,
+		OwnerID:     pgtype.UUID{Bytes: w.OwnerID, Valid: true},
+		SocietyID:   pgtype.UUID{Bytes: w.SocietyID, Valid: w.HasSociety},
+	})
+	if err != nil {
+		return WalletDetails{}, fmt.Errorf("create wallet metadata: %w", err)
 	}
 
 	return WalletDetails{

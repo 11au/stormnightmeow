@@ -3,7 +3,7 @@ services:
     image: postgres:18-alpine
     profiles:
       - local
-    command: ["postgres", "-c", "max_connections=25", "-c", "shared_buffers=64MB", "-c", "work_mem=4MB"]
+    command: ["postgres", "-c", "max_connections=40", "-c", "shared_buffers=96MB", "-c", "work_mem=4MB", "-c", "checkpoint_completion_target=0.9", "-c", "max_wal_size=256MB"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
@@ -56,7 +56,7 @@ services:
       TIGERBEETLE_ADDRESS: "warchest-tigerbeetle:3000"
       MM_PORT: 6767
       GOMEMLIMIT: "${GOMEMLIMIT:-700MiB}"
-      MM_PG_MAX_CONNS: "${MM_PG_MAX_CONNS:-8}"
+      MM_PG_MAX_CONNS: "${MM_PG_MAX_CONNS:-16}"
       MM_UPSTREAM_TLS_ADDR: "${MM_UPSTREAM_TLS_ADDR-stormnight-laptop.tailda66c2.ts.net:443}"
     mem_limit: 896m
     stop_grace_period: 20s

@@ -333,32 +333,32 @@ func TestCreateWallet(t *testing.T) {
 		}
 	})
 
-	t.Run("postgres error skips tigerbeetle", func(t *testing.T) {
-		store := newFakeAccountStore()
-		store.createErr = errors.New("db down")
-		tbClient := &fakeTBClient{}
-		svc := MoneyModuleService{Tb: tbClient, Queries: store}
-
-		_, err := svc.CreateWallet(ctx, NewWallet{Name: "Main", OwnerID: owner})
-		if err == nil {
-			t.Fatalf("expected error, got nil")
-		}
-		if len(tbClient.createdAccounts) != 0 {
-			t.Fatalf("expected tigerbeetle not to be called on postgres error")
-		}
-	})
-
-	t.Run("tigerbeetle errors propagated", func(t *testing.T) {
+	t.Run("tigerbeetle error skips postgres", func(t *testing.T) {
 		for name, tbClient := range map[string]*fakeTBClient{
 			"transport": {createAccountsErr: errors.New("tb down")},
 			"status":    {createAccountsRes: []tb.CreateAccountResult{{Status: tb.AccountExists}}},
 		} {
 			t.Run(name, func(t *testing.T) {
-				svc := MoneyModuleService{Tb: tbClient, Queries: newFakeAccountStore()}
+				store := newFakeAccountStore()
+				svc := MoneyModuleService{Tb: tbClient, Queries: store}
 				if _, err := svc.CreateWallet(ctx, NewWallet{Name: "Main", OwnerID: owner}); err == nil {
 					t.Fatalf("expected error, got nil")
 				}
+				if len(store.createdParams) != 0 {
+					t.Fatalf("expected postgres not to be called on tigerbeetle error")
+				}
 			})
+		}
+	})
+
+	t.Run("postgres error propagated", func(t *testing.T) {
+		store := newFakeAccountStore()
+		store.createErr = errors.New("db down")
+		tbClient := &fakeTBClient{createAccountsRes: created}
+		svc := MoneyModuleService{Tb: tbClient, Queries: store}
+
+		if _, err := svc.CreateWallet(ctx, NewWallet{Name: "Main", OwnerID: owner}); err == nil {
+			t.Fatalf("expected error, got nil")
 		}
 	})
 }

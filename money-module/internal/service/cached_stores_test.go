@@ -168,12 +168,18 @@ func TestWarmSystemAccounts(t *testing.T) {
 // countingSocietyStore counts GetSociety calls that reach "Postgres".
 type countingSocietyStore struct {
 	*fakeSocietyStore
-	reads int
+	reads     int
+	listReads int
 }
 
 func (c *countingSocietyStore) GetSociety(ctx context.Context, id [16]byte) (repository.Society, error) {
 	c.reads++
 	return c.fakeSocietyStore.GetSociety(ctx, id)
+}
+
+func (c *countingSocietyStore) ListSocietyAccountIDs(ctx context.Context, id [16]byte) ([][16]byte, error) {
+	c.listReads++
+	return c.fakeSocietyStore.ListSocietyAccountIDs(ctx, id)
 }
 
 func TestCachedSocietyStore(t *testing.T) {
@@ -212,5 +218,60 @@ func TestCachedSocietyStore(t *testing.T) {
 	})
 	if !errors.Is(err, ErrSocietyArchived) {
 		t.Fatalf("expected ErrSocietyArchived, got %v", err)
+	}
+}
+
+func TestCachedSocietyAccountIDsWriteThrough(t *testing.T) {
+	ctx := context.Background()
+	socID, acc1, acc2, owner := testUUID(0x50), testUUID(1), testUUID(2), testUUID(0x99)
+
+	innerSoc := &countingSocietyStore{fakeSocietyStore: newFakeSocietyStore()}
+	societies := NewCachedSocietyStore(innerSoc, 10)
+	index := societies.(SocietyAccountIndex)
+
+	innerAcc := newCountingStore()
+	accounts := NewCachedAccountStoreWithSocietyIndex(innerAcc, 10, index)
+
+	if err := societies.CreateSociety(ctx, repository.Society{ID: socID, Name: "DevSoc"}, repository.AuditEntry{}); err != nil {
+		t.Fatal(err)
+	}
+	// Newly created society caches empty account list without hitting Postgres.
+	ids, err := societies.ListSocietyAccountIDs(ctx, socID)
+	if err != nil || len(ids) != 0 || innerSoc.listReads != 0 {
+		t.Fatalf("empty society list = (%v, %v, listReads=%d)", ids, err, innerSoc.listReads)
+	}
+
+	// Creating an account in the society updates the cached account list.
+	if err := accounts.CreateAccount(ctx, db.CreateAccountParams{
+		ID:          pgID(acc1),
+		AccountType: db.NullAccountType{AccountType: db.AccountTypeREAL, Valid: true},
+		AccountName: "Main",
+		OwnerType:   db.OwnerTypeUSER,
+		OwnerID:     pgID(owner),
+		SocietyID:   pgID(socID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err = societies.ListSocietyAccountIDs(ctx, socID)
+	if err != nil || len(ids) != 1 || ids[0] != acc1 || innerSoc.listReads != 0 {
+		t.Fatalf("after create = (%v, %v, listReads=%d)", ids, err, innerSoc.listReads)
+	}
+
+	// A failed CreateAccount invalidates the cached list so the next read hits Postgres.
+	innerAcc.createErr = errors.New("connection reset")
+	if err := accounts.CreateAccount(ctx, db.CreateAccountParams{
+		ID:          pgID(acc2),
+		AccountType: db.NullAccountType{AccountType: db.AccountTypeREAL, Valid: true},
+		AccountName: "Backup",
+		OwnerType:   db.OwnerTypeUSER,
+		OwnerID:     pgID(owner),
+		SocietyID:   pgID(socID),
+	}); err == nil {
+		t.Fatal("expected create error")
+	}
+	innerSoc.accounts[socID] = [][16]byte{acc1}
+	ids, err = societies.ListSocietyAccountIDs(ctx, socID)
+	if err != nil || len(ids) != 1 || ids[0] != acc1 || innerSoc.listReads != 1 {
+		t.Fatalf("after failed create = (%v, %v, listReads=%d)", ids, err, innerSoc.listReads)
 	}
 }
