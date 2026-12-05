@@ -550,10 +550,8 @@ func (MMS MoneyModuleService) validateAccount(
 		return archivedStatus, fmt.Errorf("%s account is archived", role)
 	}
 	if !details.AccountType.Valid {
-		panic(fmt.Sprintf(
-			"invariant violation: %s account_type is NULL in postgres",
-			role,
-		))
+		return constants.TransactionInternalError,
+			fmt.Errorf("invariant violation: %s account_type is NULL in postgres", role)
 	}
 	if details.AccountType.AccountType != expectedType {
 		return constants.TransactionInvalidAccountType, fmt.Errorf(
@@ -566,22 +564,18 @@ func (MMS MoneyModuleService) validateAccount(
 	return constants.TransactionSuccess, nil
 }
 
-// helper to check that a liquidity pool is in a valid state
-func (MMS MoneyModuleService) mustReadLiquidityPool(
+func (MMS MoneyModuleService) readLiquidityPool(
 	ctx context.Context,
 	id tb.Uint128,
 	label string,
-) db.Account {
+) (db.Account, constants.TransactionStatus, error) {
 	pgID := pgtype.UUID{Bytes: id.Bytes(), Valid: true}
 	pool, err := MMS.queries().ReadAccount(ctx, pgID)
 	if err != nil {
-		panic(fmt.Sprintf(
-			"invariant violation: %s liquidity pool missing in postgres: %v",
-			label,
-			err,
-		))
+		return db.Account{}, constants.TransactionInternalError,
+			fmt.Errorf("invariant violation: %s liquidity pool missing in postgres: %w", label, err)
 	}
-	return pool
+	return pool, constants.TransactionSuccess, nil
 }
 
 func (MMS MoneyModuleService) sameLedgerTransfer(
@@ -663,8 +657,14 @@ func (MMS MoneyModuleService) crossLedgerTransfer(
 	if err != nil {
 		return [16]byte{}, status, err
 	}
-	fromPool := MMS.mustReadLiquidityPool(ctx, from.poolID, string(from.typ))
-	toPool := MMS.mustReadLiquidityPool(ctx, to.poolID, string(to.typ))
+	fromPool, status, err := MMS.readLiquidityPool(ctx, from.poolID, string(from.typ))
+	if err != nil {
+		return [16]byte{}, status, err
+	}
+	toPool, status, err := MMS.readLiquidityPool(ctx, to.poolID, string(to.typ))
+	if err != nil {
+		return [16]byte{}, status, err
+	}
 	status, err = MMS.validateAccount(
 		ctx,
 		to.id,
@@ -717,11 +717,11 @@ func (MMS MoneyModuleService) executeTransfers(
 			fmt.Errorf("failed to execute tigerbeetle transfer: %w", err)
 	}
 	if len(results) != len(transfers) {
-		panic(fmt.Sprintf(
+		return constants.TransactionInternalError, fmt.Errorf(
 			"invariant violation: expected %d tigerbeetle transfer results, got %d",
 			len(transfers),
 			len(results),
-		))
+		)
 	}
 
 	var rootCause tb.CreateTransferStatus
@@ -740,7 +740,8 @@ func (MMS MoneyModuleService) executeTransfers(
 		return constants.TransactionSuccess, nil
 	}
 	if !foundCause {
-		panic("invariant violation: linked transfer failed without root cause")
+		return constants.TransactionInternalError,
+			errors.New("invariant violation: linked transfer failed without root cause")
 	}
 
 	switch rootCause {
@@ -753,11 +754,13 @@ func (MMS MoneyModuleService) executeTransfers(
 		tb.TransferCreditAccountAlreadyClosed,
 		tb.TransferAccountsMustHaveTheSameLedger,
 		tb.TransferTransferMustHaveTheSameLedgerAsAccounts:
-		panic(fmt.Sprintf("postgres/tigerbeetle desync: %s", rootCause.String()))
+		return constants.TransactionInternalError,
+			fmt.Errorf("postgres/tigerbeetle desync: %s", rootCause.String())
 	case tb.TransferAccountsMustBeDifferent,
 		tb.TransferExists,
 		tb.TransferLinkedEventChainOpen:
-		panic(fmt.Sprintf("invariant violation: %s", rootCause.String()))
+		return constants.TransactionInternalError,
+			fmt.Errorf("invariant violation: %s", rootCause.String())
 	default:
 		return constants.TransactionTransferFailed,
 			fmt.Errorf("tigerbeetle transfer failed: %s", rootCause.String())

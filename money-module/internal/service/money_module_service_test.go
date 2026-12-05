@@ -178,14 +178,26 @@ func seedLiquidityPools(store *fakeAccountStore) {
 	store.accounts[virtualLP] = makeAccount(virtualLP, db.AccountTypeVIRTUAL, false)
 }
 
-func assertPanics(t *testing.T, fn func()) {
+func assertNoPanicInternalError(
+	t *testing.T,
+	fn func() ([16]byte, constants.TransactionStatus, error),
+) {
 	t.Helper()
 	defer func() {
-		if r := recover(); r == nil {
-			t.Fatalf("expected panic, but did not panic")
+		if r := recover(); r != nil {
+			t.Fatalf("unexpected panic: %v", r)
 		}
 	}()
-	fn()
+	txID, status, err := fn()
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if txID != ([16]byte{}) {
+		t.Fatalf("expected zero txID on error, got %x", txID)
+	}
+	if status != constants.TransactionInternalError {
+		t.Fatalf("expected status %s, got %s", constants.TransactionInternalError, status)
+	}
 }
 
 // --- Wallet CRUD Tests ---
@@ -797,8 +809,8 @@ func TestAccountToAccount_Panics(t *testing.T) {
 			tc.setup(store, tbClient)
 			svc := MoneyModuleService{Tb: tbClient, Queries: store}
 
-			assertPanics(t, func() {
-				_, _, _ = svc.AccountToAccount(ctx, payer, payee, 100)
+			assertNoPanicInternalError(t, func() ([16]byte, constants.TransactionStatus, error) {
+				return svc.AccountToAccount(ctx, payer, payee, 100)
 			})
 		})
 	}
@@ -1145,8 +1157,8 @@ func TestAccountToBudget_Panics(t *testing.T) {
 			tc.setup(store, tbClient)
 			svc := MoneyModuleService{Tb: tbClient, Queries: store}
 
-			assertPanics(t, func() {
-				_, _, _ = svc.AccountToBudget(ctx, accID, budgetID, 100)
+			assertNoPanicInternalError(t, func() ([16]byte, constants.TransactionStatus, error) {
+				return svc.AccountToBudget(ctx, accID, budgetID, 100)
 			})
 		})
 	}

@@ -1,11 +1,13 @@
 package grpc
 
 import (
+	"context"
 	"errors"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"money-module/internal/admission"
 	"money-module/internal/banking"
 	"money-module/internal/repository"
 	"money-module/internal/service"
@@ -54,6 +56,12 @@ func toStatusError(err error) error {
 		return status.Error(codes.Unavailable, "bank details are temporarily unavailable")
 	case errors.Is(err, service.ErrUnimplemented):
 		return status.Error(codes.Unimplemented, err.Error())
+	case errors.Is(err, admission.ErrOverloaded):
+		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, context.Canceled):
+		return status.Error(codes.Canceled, err.Error())
+	case errors.Is(err, context.DeadlineExceeded):
+		return status.Error(codes.DeadlineExceeded, err.Error())
 	default:
 		// The interceptor logs the redacted cause and strips it from the
 		// response.

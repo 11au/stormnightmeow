@@ -1,21 +1,19 @@
 package main
 
 import (
-	ctx "context"
+	"context"
 	"errors"
-	"fmt"
 	"log"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	db "money-module/db/postgres/generated"
-	constants "money-module/internal/config"
+	"money-module/internal/admission"
 	handlers "money-module/internal/grpc"
 	"money-module/internal/logging"
 	"money-module/internal/proxy"
@@ -30,70 +28,12 @@ import (
 	"google.golang.org/grpc"
 )
 
-func init_tb() (tb.Client, error) {
-	tbAddress := os.Getenv("TIGERBEETLE_ADDRESS")
-	if len(tbAddress) == 0 {
-		tbAddress = os.Getenv("TB_ADDRESS")
-	}
-	if len(tbAddress) == 0 {
-		tbAddress = "3000"
-	} else if strings.Contains(tbAddress, ":") {
-		// TigerBeetle's C client requires a raw IP:port, not a DNS hostname.
-		resolved, err := net.ResolveTCPAddr("tcp4", tbAddress)
-		if err != nil {
-			log.Printf("Error resolving TigerBeetle address %q: %v", tbAddress, err)
-			return nil, err
-		}
-		tbAddress = resolved.String()
-	}
-	client, err := tb.NewClient(tb.ToUint128(0),
-		[]string{tbAddress})
-	if err != nil {
-		log.Printf("Error creating client: %s", err)
-		return nil, err
-	}
-
-	// boot-strap system accounts
-	systemAccounts := []tb.Account{
-		{
-			ID:     constants.GetRealLedgerLiquidityBookId(),
-			Ledger: constants.RealAccountLedger,
-			Code:   constants.RealAccountCode,
-		},
-		{
-			ID:     constants.GetRealLedgerWorldBookId(),
-			Ledger: constants.RealAccountLedger,
-			Code:   constants.RealAccountCode,
-		},
-		{
-			ID:     constants.GetVirtualLedgerLiquidityBookId(),
-			Ledger: constants.VirtualAccountLedger,
-			Code:   constants.VirtualAccountCode,
-		},
-	}
-	results, err := client.CreateAccounts(systemAccounts)
-
-	if err != nil {
-		log.Printf("Error creating accounts: %v", err)
-		return nil, err
-	}
-
-	for _, result := range results {
-		// If the account already exists or it has been created we are fine
-		if result.Status != tb.AccountExists && result.Status != tb.AccountCreated {
-			client.Close()
-			return nil, fmt.Errorf(
-				"issue with world account creating accounts: %v",
-				result.Status.String(),
-			)
-		}
-	}
-	return client, nil
-}
-
 func main() {
 	logger := logging.New(os.Stdout, slog.LevelInfo)
 	slog.SetDefault(logger) // also routes the standard "log" package through redaction
+
+	runCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	port := os.Getenv("MM_PORT")
 	if port == "" {
@@ -102,48 +42,41 @@ func main() {
 
 	if upstream := strings.TrimSpace(os.Getenv("MM_UPSTREAM_TLS_ADDR")); upstream != "" {
 		logger.Info("starting money_module", "mode", "tls-proxy", "port", port, "upstream", upstream)
-		sigCtx, stop := signal.NotifyContext(ctx.Background(), syscall.SIGINT, syscall.SIGTERM)
-		defer stop()
-		if err := proxy.ServeTLS(sigCtx, ":"+port, upstream, logger); err != nil {
+		if err := proxy.ServeTLS(runCtx, ":"+port, upstream, logger); err != nil {
 			log.Fatalf("Upstream TLS proxy failed: %v", err)
 		}
 		return
 	}
 
 	logger.Info("starting money_module", "mode", "local", "port", port)
-	summaryCtx, cancelSummary := ctx.WithCancel(ctx.Background())
-	defer cancelSummary()
-
-	// RecoveryInterceptor is outermost so a panic in any handler (or in the
-	// logging/metadata interceptor) becomes an INTERNAL error for that one
-	// request instead of crashing the whole process.
-	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
-		handlers.RecoveryInterceptor(logger),
-		handlers.TrafficSummaryInterceptor(summaryCtx, logger, 10*time.Second),
-		handlers.UnaryInterceptor(logger),
-	))
-
-	initCtx, cancel := ctx.WithTimeout(ctx.Background(), 10*time.Second)
-	defer cancel()
 
 	dbURL := os.Getenv("MM_DATABASE_URL")
 	if dbURL == "" {
 		log.Fatal("MM_DATABASE_URL environment variable is required")
 	}
-	dbPool, err := pgxpool.New(initCtx, dbURL)
+
+	dbPool, err := openPostgresPool(runCtx, dbURL)
 	if err != nil {
-		log.Fatalf("Failed to initialise Postgres Pool: %v", err)
-	}
-	defer dbPool.Close()
-	if err = dbPool.Ping(initCtx); err != nil {
-		log.Fatalf("Failed to ping Postgres: %v", err)
+		log.Fatal(err)
 	}
 
-	tbClient, err := init_tb()
-	if err != nil {
+	var tbClient tb.Client
+	if err := retryStartup(runCtx, "tigerbeetle", 25*time.Second, func(attemptCtx context.Context) error {
+		client, err := init_tb(attemptCtx)
+		if err != nil {
+			return err
+		}
+		tbClient = client
+		return nil
+	}); err != nil {
 		log.Fatalf("Error initialising tb client: %v", err)
 	}
-	defer tbClient.Close()
+	// Closed by stopServerWithTimeout within the shutdown budget, not by a
+	// defer: pgxpool.Close blocks on connections held by stuck handlers.
+	cleanup := func() {
+		tbClient.Close()
+		dbPool.Close()
+	}
 
 	requireScope, err := boolEnv("MM_REQUIRE_SOCIETY_SCOPE")
 	if err != nil {
@@ -162,6 +95,32 @@ func main() {
 		log.Fatalf("Invalid %s: %v", fieldcrypt.KeyEnvVar, err)
 	}
 
+	handler := buildHandler(runCtx, dbPool, tbClient, requireScope, bankCipher)
+	serverOpts := append(
+		handlers.DefaultServerOptions(logger),
+		grpc.ChainUnaryInterceptor(handlers.TrafficSummaryInterceptor(runCtx, logger, 10*time.Second)),
+	)
+	grpcServer := grpc.NewServer(serverOpts...)
+	pb.RegisterMoneyModuleServer(grpcServer, handler)
+
+	lis, err := net.Listen("tcp", ":"+port)
+	if err != nil {
+		log.Fatalf("Failed to listen on port %s: %v", port, err)
+	}
+
+	log.Printf("MoneyModule gRPC server listening on :%s...", port)
+	if _, err := serveUntilShutdown(runCtx, grpcServer, lis, cleanup); err != nil {
+		log.Fatalf("gRPC server failed: %v", err)
+	}
+}
+
+func buildHandler(
+	ctx context.Context,
+	dbPool *pgxpool.Pool,
+	tbClient tb.Client,
+	requireScope bool,
+	bankCipher service.FieldCipher,
+) *handlers.MoneyModuleHandler {
 	store := repository.NewStore(dbPool)
 	// Account and society metadata are read on almost every request but only
 	// written on create/archive, so they sit behind in-process write-through
@@ -176,11 +135,13 @@ func main() {
 		Queries:   accountStore,
 		Societies: societies,
 	}
-	if err := moneyModule.WarmSystemAccounts(initCtx); err != nil {
+	warmCtx, warmCancel := context.WithTimeout(ctx, 5*time.Second)
+	if err := moneyModule.WarmSystemAccounts(warmCtx); err != nil {
 		slog.Warn("system accounts not loaded; run vm/init_db.sql", "err", err)
 	}
+	warmCancel()
 
-	handler := &handlers.MoneyModuleHandler{
+	return &handlers.MoneyModuleHandler{
 		Svc: moneyModule,
 		Societies: &service.SocietyService{
 			Store:               societies,
@@ -192,24 +153,15 @@ func main() {
 			Cipher:              bankCipher,
 			RequireSocietyScope: requireScope,
 		},
+		TransferReadQueue: admission.New(
+			handlers.DefaultTransferReadMaxActive,
+			handlers.DefaultTransferReadMaxQueued,
+			handlers.DefaultReadQueueWait,
+		),
+		SocietyReadQueue: admission.New(
+			handlers.DefaultSocietyReadMaxActive,
+			handlers.DefaultSocietyReadMaxQueued,
+			handlers.DefaultReadQueueWait,
+		),
 	}
-	pb.RegisterMoneyModuleServer(grpcServer, handler)
-
-	lis, err := net.Listen("tcp", ":"+port)
-	if err != nil {
-		log.Fatalf("Failed to listen on port %s: %v", port, err)
-	}
-
-	log.Printf("MoneyModule gRPC server listening on :%s...", port)
-	if err = grpcServer.Serve(lis); err != nil {
-		log.Fatalf("gRPC server failed: %v", err)
-	}
-}
-
-func boolEnv(name string) (bool, error) {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return false, nil
-	}
-	return strconv.ParseBool(raw)
 }

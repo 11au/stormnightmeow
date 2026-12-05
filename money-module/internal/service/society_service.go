@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"container/heap"
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -23,7 +25,7 @@ const (
 	societyTransfersLimit = 1000
 	// maxConcurrentAccountLookups bounds goroutines per request; the client
 	// batches whatever is in flight together.
-	maxConcurrentAccountLookups = 64
+	maxConcurrentAccountLookups = 16
 )
 
 // SocietyStore is the persistence the society service needs.
@@ -107,6 +109,94 @@ func (s *SocietyService) Archive(ctx context.Context, id [16]byte) (repository.S
 	return soc, err
 }
 
+func transferGreater(a, b tb.Transfer) bool {
+	if a.Timestamp != b.Timestamp {
+		return a.Timestamp > b.Timestamp
+	}
+	aBytes, bBytes := a.ID.Bytes(), b.ID.Bytes()
+	return bytes.Compare(aBytes[:], bBytes[:]) > 0
+}
+
+type transferHeap []tb.Transfer
+
+func (h transferHeap) Len() int { return len(h) }
+
+func (h transferHeap) Less(i, j int) bool {
+	return transferGreater(h[j], h[i])
+}
+
+func (h transferHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+
+func (h *transferHeap) Push(x any) {
+	*h = append(*h, x.(tb.Transfer))
+}
+
+func (h *transferHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	*h = old[:n-1]
+	return item
+}
+
+type topKTransfers struct {
+	mu    sync.Mutex
+	heap  transferHeap
+	seen  map[tb.Uint128]struct{}
+	limit int
+}
+
+func newTopKTransfers(limit int) *topKTransfers {
+	return &topKTransfers{
+		heap:  make(transferHeap, 0, limit),
+		seen:  make(map[tb.Uint128]struct{}, limit),
+		limit: limit,
+	}
+}
+
+func (c *topKTransfers) add(t tb.Transfer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if len(c.heap) == c.limit && !transferGreater(t, c.heap[0]) {
+		return
+	}
+	if _, dup := c.seen[t.ID]; dup {
+		return
+	}
+	if len(c.heap) < c.limit {
+		heap.Push(&c.heap, t)
+		c.seen[t.ID] = struct{}{}
+		return
+	}
+	delete(c.seen, c.heap[0].ID)
+	c.heap[0] = t
+	heap.Fix(&c.heap, 0)
+	c.seen[t.ID] = struct{}{}
+}
+
+func (c *topKTransfers) sortedDescending() []tb.Transfer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := append([]tb.Transfer(nil), c.heap...)
+	sort.Slice(out, func(i, j int) bool {
+		return transferGreater(out[i], out[j])
+	})
+	return out
+}
+
+// mergeNewest merges per-account transfer batches into the newest
+// societyTransfersLimit transfers overall, deduplicating by id.
+func mergeNewest(batches [][]tb.Transfer) []tb.Transfer {
+	collector := newTopKTransfers(societyTransfersLimit)
+	for _, batch := range batches {
+		for _, t := range batch {
+			collector.add(t)
+		}
+	}
+	return collector.sortedDescending()
+}
+
 // Transfers returns the newest transfers that touch any account of the
 // society, deduplicated (a transfer between two of its own accounts appears
 // once). Only this society's accounts are queried, so nothing from other
@@ -130,93 +220,55 @@ func (s *SocietyService) Transfers(ctx context.Context, id [16]byte) ([]tb.Trans
 		return nil, err
 	}
 
-	batches, err := s.fetchAccountTransfers(ctx, accountIDs)
-	if err != nil {
+	collector := newTopKTransfers(societyTransfersLimit)
+	if err := s.fetchAccountTransfers(ctx, accountIDs, collector); err != nil {
 		return nil, err
 	}
-	transfers := mergeNewest(batches)
+	transfers := collector.sortedDescending()
 
 	recordOutcome(ctx, s.Store, newAuditEntry(caller, actionSocietyTransfers,
 		resourceSociety, id, id, true, repository.OutcomeSuccess))
 	return transfers, nil
 }
 
-// mergeNewest merges per-account transfer batches into the newest
-// societyTransfersLimit transfers overall, deduplicating by id (a transfer
-// between two accounts of the same society appears once). It keeps at most
-// societyTransfersLimit transfer structs in memory regardless of how many
-// accounts the society has, so a large society cannot exhaust RAM.
-func mergeNewest(batches [][]tb.Transfer) []tb.Transfer {
-	seen := make(map[tb.Uint128]struct{})
-	h := make(transferMinHeap, 0, societyTransfersLimit)
-	for _, batch := range batches {
-		for _, t := range batch {
-			if _, dup := seen[t.ID]; dup {
-				continue
-			}
-			seen[t.ID] = struct{}{}
-			switch {
-			case h.Len() < societyTransfersLimit:
-				heap.Push(&h, t)
-			case t.Timestamp > h[0].Timestamp:
-				// Heap is full and t is newer than the oldest kept: replace.
-				h[0] = t
-				heap.Fix(&h, 0)
-			}
-		}
-	}
-	// Drain the min-heap into newest-first order.
-	out := make([]tb.Transfer, h.Len())
-	for i := len(out) - 1; i >= 0; i-- {
-		out[i] = heap.Pop(&h).(tb.Transfer)
-	}
-	return out
-}
-
-// transferMinHeap is a min-heap on Timestamp: its root is the oldest kept
-// transfer, the first to be evicted once the heap is full.
-type transferMinHeap []tb.Transfer
-
-func (h transferMinHeap) Len() int           { return len(h) }
-func (h transferMinHeap) Less(i, j int) bool { return h[i].Timestamp < h[j].Timestamp }
-func (h transferMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
-
-func (h *transferMinHeap) Push(x any) { *h = append(*h, x.(tb.Transfer)) }
-
-func (h *transferMinHeap) Pop() any {
-	old := *h
-	n := len(old)
-	x := old[n-1]
-	*h = old[:n-1]
-	return x
-}
-
 // fetchAccountTransfers queries every account concurrently. The shared
 // TigerBeetle client merges concurrent calls into a single request
 // (multi-batching), so a society with many accounts costs roughly one round
-// trip instead of one per account. Results keep the order of accountIDs.
+// trip instead of one per account. Results feed a bounded top-K collector.
 func (s *SocietyService) fetchAccountTransfers(
 	ctx context.Context,
 	accountIDs [][16]byte,
-) ([][]tb.Transfer, error) {
-	results := make([][]tb.Transfer, len(accountIDs))
-	errs := make([]error, len(accountIDs))
+	collector *topKTransfers,
+) error {
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	inFlight := make(chan struct{}, maxConcurrentAccountLookups)
 	var wg sync.WaitGroup
+	var firstErr error
+	var errMu sync.Mutex
 
-	for i, accountID := range accountIDs {
-		if err := ctx.Err(); err != nil {
-			wg.Wait()
-			return nil, err
+dispatch:
+	for _, accountID := range accountIDs {
+		if fetchCtx.Err() != nil {
+			break
 		}
-		inFlight <- struct{}{}
+		select {
+		case inFlight <- struct{}{}:
+		case <-fetchCtx.Done():
+			break dispatch
+		}
+		if fetchCtx.Err() != nil {
+			<-inFlight
+			break
+		}
 		wg.Add(1)
-		go func(i int, accountID [16]byte) {
+		go func(accountID [16]byte) {
 			defer func() {
 				<-inFlight
 				wg.Done()
 			}()
-			results[i], errs[i] = s.Tb.GetAccountTransfers(tb.AccountFilter{
+			batch, err := s.Tb.GetAccountTransfers(tb.AccountFilter{
 				AccountID: tb.BytesToUint128(accountID),
 				Limit:     societyTransfersLimit,
 				Flags: tb.AccountFilterFlags{
@@ -225,14 +277,26 @@ func (s *SocietyService) fetchAccountTransfers(
 					Reversed: true,
 				}.ToUint32(),
 			})
-		}(i, accountID)
+			if err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				errMu.Unlock()
+				return
+			}
+			for _, t := range batch {
+				collector.add(t)
+			}
+		}(accountID)
 	}
 	wg.Wait()
 
-	if err := errors.Join(errs...); err != nil {
-		return nil, fmt.Errorf("fetch society transfers: %w", err)
+	if firstErr != nil {
+		return fmt.Errorf("fetch society transfers: %w", firstErr)
 	}
-	return results, nil
+	return fetchCtx.Err()
 }
 
 // authorize checks a scoped caller is acting on its own society. Other

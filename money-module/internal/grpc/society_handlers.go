@@ -61,6 +61,11 @@ func (h *MoneyModuleHandler) GetSocietyTransfers(
 	if err != nil {
 		return nil, err
 	}
+	release, err := acquireReadSlot(ctx, h.SocietyReadQueue)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	transfers, err := h.Societies.Transfers(ctx, id)
 	if err != nil {
 		return nil, toStatusError(err)

@@ -6,6 +6,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"money-module/internal/admission"
 	constants "money-module/internal/config"
 	"money-module/internal/service"
 	pb "warchest/protos/mm_pb"
@@ -15,9 +16,11 @@ import (
 
 type MoneyModuleHandler struct {
 	pb.UnimplementedMoneyModuleServer
-	Svc         *service.MoneyModuleService
-	Societies   *service.SocietyService
-	BankDetails *service.BankDetailsService
+	Svc               *service.MoneyModuleService
+	Societies         *service.SocietyService
+	BankDetails       *service.BankDetailsService
+	TransferReadQueue *admission.Queue
+	SocietyReadQueue  *admission.Queue
 }
 
 // --- Account & budget metadata routes ---
@@ -343,16 +346,39 @@ func (h *MoneyModuleHandler) SendBetweenBudgets(
 }
 
 func toProtoTransfers(transfers []tb.Transfer) []*pb.Transfer {
-	out := make([]*pb.Transfer, 0, len(transfers))
-	for _, transfer := range transfers {
+	if len(transfers) == 0 {
+		return nil
+	}
+	const uuidLen = 16
+	const uuidsPerTransfer = 3
+	const transferBytes = uuidLen * uuidsPerTransfer
+
+	n := len(transfers)
+	items := make([]pb.Transfer, n)
+	uuids := make([]pb.UUID, n*uuidsPerTransfer)
+	raw := make([]byte, n*transferBytes)
+	out := make([]*pb.Transfer, n)
+	for i, transfer := range transfers {
+		base := i * transferBytes
+		idSlice := raw[base : base+uuidLen : base+uuidLen]
+		debitSlice := raw[base+uuidLen : base+2*uuidLen : base+2*uuidLen]
+		creditSlice := raw[base+2*uuidLen : base+transferBytes : base+transferBytes]
 		id := transfer.ID.Bytes()
 		debit := transfer.DebitAccountID.Bytes()
 		credit := transfer.CreditAccountID.Bytes()
-		out = append(out, &pb.Transfer{
-			TransferId: &pb.UUID{Value: id[:]},
-			Sender:     &pb.UUID{Value: debit[:]},
-			Receiver:   &pb.UUID{Value: credit[:]},
-		})
+		copy(idSlice, id[:])
+		copy(debitSlice, debit[:])
+		copy(creditSlice, credit[:])
+		u := i * uuidsPerTransfer
+		items[i] = pb.Transfer{
+			TransferId: &uuids[u],
+			Sender:     &uuids[u+1],
+			Receiver:   &uuids[u+2],
+		}
+		uuids[u].Value = idSlice
+		uuids[u+1].Value = debitSlice
+		uuids[u+2].Value = creditSlice
+		out[i] = &items[i]
 	}
 	return out
 }
@@ -365,6 +391,11 @@ func (h *MoneyModuleHandler) GetAccountTransfers(
 	if err != nil {
 		return nil, err
 	}
+	release, err := acquireReadSlot(ctx, h.TransferReadQueue)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	transfers, txStatus, err := h.Svc.GetAllAccountTransfers(ctx, accountUUID)
 	if err != nil {
@@ -382,6 +413,11 @@ func (h *MoneyModuleHandler) GetBudgetTransfers(
 	if err != nil {
 		return nil, err
 	}
+	release, err := acquireReadSlot(ctx, h.TransferReadQueue)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 
 	transfers, txStatus, err := h.Svc.GetAllBudgetTransfers(ctx, budgetUUID)
 	if err != nil {

@@ -3,10 +3,12 @@ services:
     image: postgres:18-alpine
     profiles:
       - local
+    command: ["postgres", "-c", "max_connections=25", "-c", "shared_buffers=64MB", "-c", "work_mem=4MB"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
       POSTGRES_DB: money_module
+    mem_limit: 384m
     networks:
       - devsoc-network
     volumes:
@@ -23,12 +25,13 @@ services:
       dockerfile: Dockerfile
     profiles:
       - local
+    mem_limit: 2432m
     networks:
       - devsoc-network
     volumes:
       - tigerbeetle_data:/data
     environment:
-      TIGERBEETLE_CACHE_GRID: "${TIGERBEETLE_CACHE_GRID:-256MiB}"
+      TIGERBEETLE_CACHE_GRID: "${TIGERBEETLE_CACHE_GRID:-128MiB}"
     # Production mode locks its memory; allow it so pages are never swapped out.
     ulimits:
       memlock:
@@ -49,11 +52,14 @@ services:
     environment:
       MM_BANK_ENCRYPTION_KEY: "${MM_BANK_ENCRYPTION_KEY:-}"
       MM_REQUIRE_SOCIETY_SCOPE: "${MM_REQUIRE_SOCIETY_SCOPE:-false}"
-      MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable&pool_max_conns=64"
+      MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable"
       TIGERBEETLE_ADDRESS: "warchest-tigerbeetle:3000"
       MM_PORT: 6767
-      GOMEMLIMIT: "${GOMEMLIMIT:-600MiB}"
+      GOMEMLIMIT: "${GOMEMLIMIT:-700MiB}"
+      MM_PG_MAX_CONNS: "${MM_PG_MAX_CONNS:-8}"
       MM_UPSTREAM_TLS_ADDR: "${MM_UPSTREAM_TLS_ADDR-stormnight-laptop.tailda66c2.ts.net:443}"
+    mem_limit: 896m
+    stop_grace_period: 20s
     networks:
       - devsoc-network
     security_opt:
