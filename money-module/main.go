@@ -8,7 +8,8 @@ import (
 	"os"
 	"strings"
 	"time"
-
+	
+	"money-module/internal/bankcrypto"
 	constants "money-module/internal/config"
 	handlers "money-module/internal/grpc"
 	service "money-module/internal/service"
@@ -18,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	tb "github.com/tigerbeetle/tigerbeetle-go"
 	"google.golang.org/grpc"
+
 )
 
 func init_tb() (tb.Client, error) {
@@ -91,6 +93,15 @@ func main() {
 	if dbURL == "" {
 		log.Fatal("MM_DATABASE_URL environment variable is required")
 	}
+	// Load bank encryption
+	bankKey, err := constants.LoadBankEncryptionKey()
+	if err != nil {
+		log.Fatalf("Invalid bank encryption configuration: %v", err)
+	}
+	bankCipher, err := bankcrypto.New(bankKey)
+	if err != nil {
+		log.Fatalf("Failed to initialise bank encryption: %v", err)
+	}
 
 	dbPool, err := pgxpool.New(initCtx, dbURL)
 	if err != nil {
@@ -110,6 +121,7 @@ func main() {
 	service := &service.MoneyModuleService{
 		Tb: tbClient,
 		Pg: dbPool,
+		BankCipher: bankCipher,
 	}
 
 	handler := &handlers.MoneyModuleHandler{

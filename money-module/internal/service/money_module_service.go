@@ -14,7 +14,10 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	tb "github.com/tigerbeetle/tigerbeetle-go"
+	"money-module/internal/bankcrypto"
 )
+
+
 
 // Bring service layer expectations of repo so we can override for tests
 type AccountStore interface {
@@ -24,9 +27,10 @@ type AccountStore interface {
 }
 
 type MoneyModuleService struct {
-	Tb      tb.Client
-	Pg      *pgxpool.Pool
-	Queries AccountStore
+	Tb         tb.Client
+	Pg         *pgxpool.Pool
+	Queries    AccountStore
+	BankCipher *bankcrypto.Cipher
 }
 
 func (MMS MoneyModuleService) queries() AccountStore {

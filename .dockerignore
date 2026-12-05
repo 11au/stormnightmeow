@@ -15,3 +15,6 @@ frontend/dist
 
 # Misc
 *.md
+
+# Encryption Data
+.devcontainer/secrets/

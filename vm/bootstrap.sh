@@ -17,6 +17,26 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
+# Generation of key
+SECRETS_DIR="${REPO_ROOT}/.devcontainer/secrets"
+BANK_ENV_FILE="${SECRETS_DIR}/bank.env"
+echo "[0/4] Ensuring bank key encryption key exists"
+if [ ! -f "${BANK_ENV_FILE}" ]; then
+    mkdir -p "${SECRETS_DIR}"
+    chmod 700 "${SECRETS_DIR}"
+    # Blocks access unless the user and groups
+    umask 077
+    if [ -n "${MM_BANK_ENCRYPTION_KEY:-}" ]; then
+      KEY="${MM_BANK_ENCRYPTION_KEY}"
+    else
+      KEY="$(openssl rand -base64 32)"
+    fi
+    printf 'MM_BANK_ENCRYPTION_KEY=%s\n' "${KEY}" > "${BANK_ENV_FILE}"
+    echo "Bank encryption key created."
+  else
+    echo "Bank encryption key already present, reusing it."
+  fi
+
 echo "[1/4] Starting Postgres and TigerBeetle..."
 docker compose -f "${COMPOSE_FILE}" up -d --build warchest-postgres-mm warchest-tigerbeetle
 

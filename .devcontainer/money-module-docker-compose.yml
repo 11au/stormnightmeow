@@ -32,6 +32,8 @@ services:
       dockerfile: money-module/Dockerfile
     ports:
       - "6767:6767"
+    env_file:
+      - ./secrets/bank.env
     environment:
       MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable"
       TIGERBEETLE_ADDRESS: "warchest-tigerbeetle:3000"
