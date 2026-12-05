@@ -18,3 +18,5 @@ frontend/dist
 
 # Encryption Data
 .devcontainer/secrets/
+.env
+**/.env

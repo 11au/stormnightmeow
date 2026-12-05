@@ -2,16 +2,22 @@ package main
 
 import (
 	ctx "context"
+	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
-	
-	"money-module/internal/bankcrypto"
+
+	db "money-module/db/postgres/generated"
 	constants "money-module/internal/config"
 	handlers "money-module/internal/grpc"
+	"money-module/internal/logging"
+	"money-module/internal/repository"
+	"money-module/internal/security/fieldcrypt"
 	service "money-module/internal/service"
 
 	pb "warchest/protos/mm_pb"
@@ -19,7 +25,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	tb "github.com/tigerbeetle/tigerbeetle-go"
 	"google.golang.org/grpc"
-
 )
 
 func init_tb() (tb.Client, error) {
@@ -84,7 +89,15 @@ func init_tb() (tb.Client, error) {
 }
 
 func main() {
-	grpcServer := grpc.NewServer()
+	logger := logging.New(os.Stdout, slog.LevelInfo)
+	slog.SetDefault(logger) // also routes the standard "log" package through redaction
+	// RecoveryInterceptor is outermost so a panic in any handler (or in the
+	// logging/metadata interceptor) becomes an INTERNAL error for that one
+	// request instead of crashing the whole process.
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
+		handlers.RecoveryInterceptor(logger),
+		handlers.UnaryInterceptor(logger),
+	))
 
 	initCtx, cancel := ctx.WithTimeout(ctx.Background(), 10*time.Second)
 	defer cancel()
@@ -93,16 +106,6 @@ func main() {
 	if dbURL == "" {
 		log.Fatal("MM_DATABASE_URL environment variable is required")
 	}
-	// Load bank encryption
-	bankKey, err := constants.LoadBankEncryptionKey()
-	if err != nil {
-		log.Fatalf("Invalid bank encryption configuration: %v", err)
-	}
-	bankCipher, err := bankcrypto.New(bankKey)
-	if err != nil {
-		log.Fatalf("Failed to initialise bank encryption: %v", err)
-	}
-
 	dbPool, err := pgxpool.New(initCtx, dbURL)
 	if err != nil {
 		log.Fatalf("Failed to initialise Postgres Pool: %v", err)
@@ -118,14 +121,51 @@ func main() {
 	}
 	defer tbClient.Close()
 
-	service := &service.MoneyModuleService{
-		Tb: tbClient,
-		Pg: dbPool,
-		BankCipher: bankCipher,
+	requireScope, err := boolEnv("MM_REQUIRE_SOCIETY_SCOPE")
+	if err != nil {
+		log.Fatalf("Invalid MM_REQUIRE_SOCIETY_SCOPE: %v", err)
+	}
+
+	// Bank details are only served when the encryption key is configured;
+	// without it those routes return Unavailable and nothing is stored.
+	var bankCipher service.FieldCipher
+	if c, err := fieldcrypt.NewFromEnv(); err == nil {
+		bankCipher = c
+	} else if errors.Is(err, fieldcrypt.ErrKeyMissing) {
+		slog.Warn("bank details disabled: encryption key not configured",
+			"env", fieldcrypt.KeyEnvVar)
+	} else {
+		log.Fatalf("Invalid %s: %v", fieldcrypt.KeyEnvVar, err)
+	}
+
+	store := repository.NewStore(dbPool)
+	// Account and society metadata are read on almost every request but only
+	// written on create/archive, so they sit behind in-process write-through
+	// caches. Postgres stays the source of truth. Bank details are never
+	// cached: every read must be audited.
+	societies := service.NewCachedSocietyStore(store, service.DefaultSocietyCacheEntries)
+	moneyModule := &service.MoneyModuleService{
+		Tb:        tbClient,
+		Pg:        dbPool,
+		Queries:   service.NewCachedAccountStore(db.New(dbPool), service.DefaultAccountCacheEntries),
+		Societies: societies,
+	}
+	if err := moneyModule.WarmSystemAccounts(initCtx); err != nil {
+		slog.Warn("system accounts not loaded; run vm/init_db.sql", "err", err)
 	}
 
 	handler := &handlers.MoneyModuleHandler{
-		Svc: service,
+		Svc: moneyModule,
+		Societies: &service.SocietyService{
+			Store:               societies,
+			Tb:                  tbClient,
+			RequireSocietyScope: requireScope,
+		},
+		BankDetails: &service.BankDetailsService{
+			Store:               store,
+			Cipher:              bankCipher,
+			RequireSocietyScope: requireScope,
+		},
 	}
 	pb.RegisterMoneyModuleServer(grpcServer, handler)
 
@@ -143,4 +183,12 @@ func main() {
 	if err = grpcServer.Serve(lis); err != nil {
 		log.Fatalf("gRPC server failed: %v", err)
 	}
+}
+
+func boolEnv(name string) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(raw)
 }

@@ -1,0 +1,158 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	db "money-module/db/postgres/generated"
+	"money-module/internal/cache"
+	constants "money-module/internal/config"
+	"money-module/internal/repository"
+
+	"github.com/jackc/pgx/v5/pgtype"
+)
+
+// Default cache sizes. An account entry is roughly 250 bytes, so the
+// defaults stay around 50 MB at worst on the 4 GiB VM.
+const (
+	DefaultAccountCacheEntries = 200_000
+	DefaultSocietyCacheEntries = 20_000
+)
+
+// The caches below are write-through: every write goes to Postgres first
+// and only then updates memory, and misses read from Postgres. Postgres
+// stays the source of truth, so a restart only empties the cache.
+//
+// They are correct for a single money_module process (the deployed
+// topology). Running several replicas would need cross-process
+// invalidation before enabling them.
+
+// cachedAccountStore caches account metadata, which every payment reads 2-4
+// times but which only changes on create and archive.
+type cachedAccountStore struct {
+	inner    AccountStore
+	accounts *cache.Map[[16]byte, db.Account]
+}
+
+// NewCachedAccountStore wraps inner with an in-process write-through cache.
+func NewCachedAccountStore(inner AccountStore, maxEntries int) AccountStore {
+	return &cachedAccountStore{
+		inner:    inner,
+		accounts: cache.New[[16]byte, db.Account](maxEntries),
+	}
+}
+
+func (s *cachedAccountStore) CreateAccount(ctx context.Context, arg db.CreateAccountParams) error {
+	if err := s.inner.CreateAccount(ctx, arg); err != nil {
+		// The insert may or may not have landed; let the next read decide.
+		s.accounts.Delete(arg.ID.Bytes)
+		return err
+	}
+	s.accounts.Set(arg.ID.Bytes, db.Account{
+		ID:          arg.ID,
+		AccountType: arg.AccountType,
+		AccountName: arg.AccountName,
+		OwnerType:   arg.OwnerType,
+		OwnerID:     arg.OwnerID,
+		SocietyID:   arg.SocietyID,
+	})
+	return nil
+}
+
+// ReadAccount serves cached rows. Missing accounts (pgx.ErrNoRows) and other
+// errors are never cached, so an account created later is seen immediately.
+func (s *cachedAccountStore) ReadAccount(ctx context.Context, id pgtype.UUID) (db.Account, error) {
+	if !id.Valid {
+		return s.inner.ReadAccount(ctx, id)
+	}
+	return s.accounts.GetOrLoad(id.Bytes, func() (db.Account, error) {
+		return s.inner.ReadAccount(ctx, id)
+	})
+}
+
+func (s *cachedAccountStore) ArchiveAccount(ctx context.Context, id pgtype.UUID) error {
+	if err := s.inner.ArchiveAccount(ctx, id); err != nil {
+		s.accounts.Delete(id.Bytes)
+		return err
+	}
+	s.accounts.Update(id.Bytes, func(a db.Account) db.Account {
+		if !a.ArchivedAt.Valid {
+			a.ArchivedAt = pgtype.Timestamptz{Time: time.Now(), Valid: true}
+		}
+		return a
+	})
+	return nil
+}
+
+// cachedSocietyStore caches society rows, read by every wallet creation
+// and society route but written only on create and archive.
+type cachedSocietyStore struct {
+	SocietyStore
+	societies *cache.Map[[16]byte, repository.Society]
+}
+
+// NewCachedSocietyStore wraps inner with an in-process write-through cache.
+// Audit writes, account listings and bank-detail purges pass straight
+// through.
+func NewCachedSocietyStore(inner SocietyStore, maxEntries int) SocietyStore {
+	return &cachedSocietyStore{
+		SocietyStore: inner,
+		societies:    cache.New[[16]byte, repository.Society](maxEntries),
+	}
+}
+
+func (s *cachedSocietyStore) CreateSociety(
+	ctx context.Context,
+	soc repository.Society,
+	audit repository.AuditEntry,
+) error {
+	if err := s.SocietyStore.CreateSociety(ctx, soc, audit); err != nil {
+		return err
+	}
+	s.societies.Set(soc.ID, soc)
+	return nil
+}
+
+func (s *cachedSocietyStore) GetSociety(ctx context.Context, id [16]byte) (repository.Society, error) {
+	return s.societies.GetOrLoad(id, func() (repository.Society, error) {
+		return s.SocietyStore.GetSociety(ctx, id)
+	})
+}
+
+func (s *cachedSocietyStore) ArchiveSociety(
+	ctx context.Context,
+	id [16]byte,
+	audit repository.AuditEntry,
+	purgeAudit repository.AuditEntry,
+) (repository.Society, [][16]byte, error) {
+	soc, purged, err := s.SocietyStore.ArchiveSociety(ctx, id, audit, purgeAudit)
+	if err != nil {
+		s.societies.Delete(id)
+		return repository.Society{}, nil, err
+	}
+	s.societies.Set(id, soc)
+	return soc, purged, nil
+}
+
+// WarmSystemAccounts loads the world account and both liquidity pools into
+// the account cache, so the first payments do not pay for those reads, and
+// reports any that are missing.
+func (MMS MoneyModuleService) WarmSystemAccounts(ctx context.Context) error {
+	system := []struct {
+		name string
+		id   [16]byte
+	}{
+		{"real ledger world account", constants.GetRealLedgerWorldBookId().Bytes()},
+		{"real ledger liquidity pool", constants.GetRealLedgerLiquidityBookId().Bytes()},
+		{"virtual ledger liquidity pool", constants.GetVirtualLedgerLiquidityBookId().Bytes()},
+	}
+	var errs []error
+	for _, acc := range system {
+		if _, err := MMS.queries().ReadAccount(ctx, pgtype.UUID{Bytes: acc.id, Valid: true}); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", acc.name, err))
+		}
+	}
+	return errors.Join(errs...)
+}

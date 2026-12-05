@@ -9,28 +9,36 @@ import (
 	pb "warchest/protos/mm_pb"
 
 	constants "money-module/internal/config"
+	"money-module/internal/repository"
+	"money-module/internal/requestctx"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	tb "github.com/tigerbeetle/tigerbeetle-go"
-	"money-module/internal/bankcrypto"
 )
 
-
-
 // Bring service layer expectations of repo so we can override for tests
+// AccountStore is the subset of the sqlc queries the service uses, so tests
+// can substitute a fake.
 type AccountStore interface {
 	CreateAccount(ctx context.Context, arg db.CreateAccountParams) error
 	ReadAccount(ctx context.Context, id pgtype.UUID) (db.Account, error)
 	ArchiveAccount(ctx context.Context, id pgtype.UUID) error
 }
 
+// SocietyReader looks up societies when wallets are attached to one.
+type SocietyReader interface {
+	GetSociety(ctx context.Context, id [16]byte) (repository.Society, error)
+}
+
 type MoneyModuleService struct {
-	Tb         tb.Client
-	Pg         *pgxpool.Pool
-	Queries    AccountStore
-	BankCipher *bankcrypto.Cipher
+	Tb        tb.Client
+	Pg        *pgxpool.Pool
+	Queries   AccountStore
+	Societies SocietyReader
+	// NewID is overridable in tests.
+	NewID func() [16]byte
 }
 
 func (MMS MoneyModuleService) queries() AccountStore {
@@ -40,23 +48,11 @@ func (MMS MoneyModuleService) queries() AccountStore {
 	return db.New(MMS.Pg)
 }
 
-// Public methods for CRUA on specific accounts
-type AccountService interface {
-	CreateAccount(ctx context.Context, uuid [16]byte) error
-	ReadAccount(
-		ctx context.Context,
-		uuid [16]byte,
-		accountType constants.AccountType,
-	) (pb.OwnerType, *pb.UUID, pb.WalletType, string, bool, error)
-	UpdateAccount(
-		ctx context.Context,
-		uuid [16]byte,
-		ownerType string,
-		owerId [16]byte,
-		walletName string,
-		accountType constants.AccountType,
-	) error
-	ArchiveAccount(ctx context.Context, uuid [16]byte) error
+func (MMS MoneyModuleService) newID() [16]byte {
+	if MMS.NewID != nil {
+		return MMS.NewID()
+	}
+	return tb.ID().Bytes()
 }
 
 // Public methods for various types of transactions.
@@ -105,76 +101,187 @@ type TransactionService interface {
 	) ([]tb.Transfer, constants.TransactionStatus, error)
 }
 
-func (MMS MoneyModuleService) CreateAccount(
+// NewWallet describes a real account or virtual budget to create.
+type NewWallet struct {
+	Kind       constants.AccountType // constants.ACCOUNT or constants.BUDGET
+	Name       string
+	OwnerType  pb.OwnerType
+	OwnerID    [16]byte
+	SocietyID  [16]byte
+	HasSociety bool
+}
+
+// WalletDetails is the stored metadata of an account or budget.
+type WalletDetails struct {
+	ID         [16]byte
+	Name       string
+	OwnerType  pb.OwnerType
+	OwnerID    [16]byte
+	WalletType pb.WalletType
+	SocietyID  [16]byte
+	HasSociety bool
+	Archived   bool
+}
+
+// CreateWallet creates the wallet in Postgres (metadata) and TigerBeetle
+// (balances) under a freshly generated id.
+func (MMS MoneyModuleService) CreateWallet(
 	ctx context.Context,
-	uuid [16]byte,
-	name string,
-	ownerType string,
-	accountType constants.AccountType,
-) error {
-	var pgOwnerType db.OwnerType
-	if err := pgOwnerType.Scan(ownerType); err != nil {
-		return err
+	w NewWallet,
+) (WalletDetails, error) {
+	name, err := normalizeDisplayName(w.Name, ErrInvalidWalletName)
+	if err != nil {
+		return WalletDetails{}, err
+	}
+	if w.OwnerID == ([16]byte{}) {
+		return WalletDetails{}, ErrInvalidOwner
+	}
+	ownerType, err := toDBOwnerType(w.OwnerType)
+	if err != nil {
+		return WalletDetails{}, err
 	}
 
-	// create in metadata db
-	queries := MMS.queries()
-	queryInfo := db.CreateAccountParams{
-		ID:          pgtype.UUID{Bytes: uuid, Valid: true},
-		AccountType: db.NullAccountType{AccountType: db.AccountTypeREAL, Valid: true},
-		AccountName: name,
-		OwnerType:   pgOwnerType,
+	dbType, ledger, code := db.AccountTypeREAL, constants.RealAccountLedger, constants.RealAccountCode
+	walletType := pb.WalletType_ACCOUNT
+	if w.Kind == constants.BUDGET {
+		dbType, ledger, code = db.AccountTypeVIRTUAL, constants.VirtualAccountLedger, constants.VirtualAccountCode
+		walletType = pb.WalletType_BUDGET
 	}
-	if err := queries.CreateAccount(ctx, queryInfo); err != nil {
-		return err
+
+	caller := requestctx.CallerFrom(ctx)
+	if caller.Scoped && (!w.HasSociety || w.SocietyID != caller.SocietyID) {
+		return WalletDetails{}, ErrSocietyMismatch
+	}
+	if w.HasSociety {
+		if MMS.Societies == nil {
+			return WalletDetails{}, ErrSocietyNotFound
+		}
+		soc, err := MMS.Societies.GetSociety(ctx, w.SocietyID)
+		if errors.Is(err, repository.ErrNotFound) {
+			return WalletDetails{}, ErrSocietyNotFound
+		}
+		if err != nil {
+			return WalletDetails{}, err
+		}
+		if soc.Archived {
+			return WalletDetails{}, ErrSocietyArchived
+		}
+	}
+
+	id := MMS.newID()
+	err = MMS.queries().CreateAccount(ctx, db.CreateAccountParams{
+		ID:          pgtype.UUID{Bytes: id, Valid: true},
+		AccountType: db.NullAccountType{AccountType: dbType, Valid: true},
+		AccountName: name,
+		OwnerType:   ownerType,
+		OwnerID:     pgtype.UUID{Bytes: w.OwnerID, Valid: true},
+		SocietyID:   pgtype.UUID{Bytes: w.SocietyID, Valid: w.HasSociety},
+	})
+	if err != nil {
+		return WalletDetails{}, fmt.Errorf("create wallet metadata: %w", err)
 	}
 
 	// User accounts and budgets are credit-normal (balance = credits - debits).
 	// Setting DebitsMustNotExceedCredits guarantees TigerBeetle rejects any transfer
 	// that would push the balance below 0 (world/liquidity pool accounts use Flags: 0).
-	newAccount := tb.Account{
-		ID:     tb.BytesToUint128(uuid),
-		Ledger: constants.RealAccountLedger,
-		Code:   constants.RealAccountCode,
+	results, err := MMS.Tb.CreateAccounts([]tb.Account{{
+		ID:     tb.BytesToUint128(id),
+		Ledger: ledger,
+		Code:   code,
 		Flags:  tb.AccountFlags{DebitsMustNotExceedCredits: true}.ToUint16(),
+	}})
+	if err != nil {
+		return WalletDetails{}, fmt.Errorf("create wallet ledger account: %w", err)
 	}
-	_, err := MMS.Tb.CreateAccounts([]tb.Account{newAccount})
-	return err
+	for _, res := range results {
+		if res.Status != tb.AccountCreated {
+			return WalletDetails{}, fmt.Errorf(
+				"create wallet ledger account: %s", res.Status.String(),
+			)
+		}
+	}
+
+	return WalletDetails{
+		ID:         id,
+		Name:       name,
+		OwnerType:  w.OwnerType,
+		OwnerID:    w.OwnerID,
+		WalletType: walletType,
+		SocietyID:  w.SocietyID,
+		HasSociety: w.HasSociety,
+	}, nil
 }
 
-// helper to convert from repo type -> handler type
-// probably shouldn't exist but we ball
-func toProtoOwnerType(t db.OwnerType) pb.OwnerType {
+func toDBOwnerType(t pb.OwnerType) (db.OwnerType, error) {
+	switch t {
+	case pb.OwnerType_USER:
+		return db.OwnerTypeUSER, nil
+	case pb.OwnerType_ORG:
+		return db.OwnerTypeORGANISATION, nil
+	default:
+		return "", ErrInvalidOwnerType
+	}
+}
+
+// toProtoOwnerType maps a stored owner type to the API enum. System accounts
+// (PLATFORM, WORLD) have no API representation; ok is false for them. Since
+// owner_type comes from stored data that a request can reach by id, callers
+// return an error rather than letting an unexpected value panic.
+func toProtoOwnerType(t db.OwnerType) (pb.OwnerType, bool) {
 	switch t {
 	case db.OwnerTypeUSER:
-		return pb.OwnerType_USER
+		return pb.OwnerType_USER, true
 	case db.OwnerTypeORGANISATION:
-		return pb.OwnerType_ORG
+		return pb.OwnerType_ORG, true
 	default:
-		panic("unsupported owner type: " + t)
+		return pb.OwnerType_USER, false
 	}
 }
 
-func (MMS MoneyModuleService) ReadAccount(
+// ReadWallet returns wallet metadata. Wallets outside a scoped caller's
+// society are reported as not found.
+func (MMS MoneyModuleService) ReadWallet(
 	ctx context.Context,
-	uuid [16]byte,
-	accountType constants.AccountType,
-) (pb.OwnerType, *pb.UUID, pb.WalletType, string, bool, error) {
-	//TODO: accountType not used
-	id := pgtype.UUID{Bytes: uuid, Valid: true}
-	account, err := MMS.queries().ReadAccount(ctx, id)
+	id [16]byte,
+) (WalletDetails, error) {
+	account, err := MMS.queries().ReadAccount(ctx, pgtype.UUID{Bytes: id, Valid: true})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WalletDetails{}, ErrAccountNotFound
+	}
 	if err != nil {
-		return pb.OwnerType_USER, nil, pb.WalletType_BUDGET, "", false, err
+		return WalletDetails{}, err
+	}
+	caller := requestctx.CallerFrom(ctx)
+	if !caller.CanAccess(account.SocietyID.Bytes, account.SocietyID.Valid) {
+		return WalletDetails{}, ErrAccountNotFound
 	}
 
-	ownerID := &pb.UUID{Value: account.OwnerID.Bytes[:]}
-	return toProtoOwnerType(account.OwnerType),
-		ownerID,
-		pb.WalletType_BUDGET,
-		account.AccountName,
-		account.ArchivedAt.Valid,
-		nil
+	ownerType, ok := toProtoOwnerType(account.OwnerType)
+	if !ok {
+		// A PLATFORM/WORLD system account (e.g. a liquidity pool), reachable
+		// by its seeded id. It is not a user-facing wallet: report not found
+		// rather than leaking its existence or failing the request.
+		return WalletDetails{}, ErrAccountNotFound
+	}
+
+	walletType := pb.WalletType_ACCOUNT
+	if account.AccountType.Valid && account.AccountType.AccountType == db.AccountTypeVIRTUAL {
+		walletType = pb.WalletType_BUDGET
+	}
+	return WalletDetails{
+		ID:         id,
+		Name:       account.AccountName,
+		OwnerType:  ownerType,
+		OwnerID:    account.OwnerID.Bytes,
+		WalletType: walletType,
+		SocietyID:  account.SocietyID.Bytes,
+		HasSociety: account.SocietyID.Valid,
+		Archived:   account.ArchivedAt.Valid,
+	}, nil
 }
+
+// ErrUnimplemented is returned by operations the module does not support yet.
+var ErrUnimplemented = errors.New("not implemented")
 
 func (MMS MoneyModuleService) UpdateAccount(
 	ctx context.Context,
@@ -184,11 +291,22 @@ func (MMS MoneyModuleService) UpdateAccount(
 	walletName string,
 	accountType constants.AccountType,
 ) error {
-	return errors.New("Unimplemented")
+	return ErrUnimplemented
 }
 
-func (MMS MoneyModuleService) ArchiveAccount(ctx context.Context, uuid [16]byte) error {
-	return MMS.queries().ArchiveAccount(ctx, pgtype.UUID{Bytes: uuid, Valid: true})
+// ArchiveWallet soft-archives a wallet the caller can see and returns its
+// updated metadata.
+func (MMS MoneyModuleService) ArchiveWallet(
+	ctx context.Context,
+	id [16]byte,
+) (WalletDetails, error) {
+	if _, err := MMS.ReadWallet(ctx, id); err != nil {
+		return WalletDetails{}, err
+	}
+	if err := MMS.queries().ArchiveAccount(ctx, pgtype.UUID{Bytes: id, Valid: true}); err != nil {
+		return WalletDetails{}, err
+	}
+	return MMS.ReadWallet(ctx, id)
 }
 
 // --- Public Transaction Methods ---
@@ -355,6 +473,19 @@ func (MMS MoneyModuleService) getAccountTransfers(
 	)
 	if err != nil {
 		return nil, status, err
+	}
+	if caller := requestctx.CallerFrom(ctx); caller.Scoped {
+		// Transfer history is society-owned data: hide other societies'
+		// accounts exactly as if they did not exist.
+		details, err := MMS.queries().ReadAccount(ctx, pgtype.UUID{Bytes: id, Valid: true})
+		if err != nil {
+			return nil, constants.TransactionInternalError,
+				fmt.Errorf("failed to read %s account: %w", role, err)
+		}
+		if !caller.CanAccess(details.SocietyID.Bytes, details.SocietyID.Valid) {
+			return nil, constants.TransactionAccountNotFound,
+				fmt.Errorf("%s account not found", role)
+		}
 	}
 
 	transfers, err := MMS.Tb.GetAccountTransfers(tb.AccountFilter{

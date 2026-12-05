@@ -6,6 +6,32 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 COMPOSE_FILE="${REPO_ROOT}/.devcontainer/money-module-docker-compose.yml"
 INIT_SQL="${SCRIPT_DIR}/init_db.sql"
 MM_PORT="${MM_PORT:-6767}"
+# Compose reads this file for variable substitution on every run.
+COMPOSE_ENV_FILE="${REPO_ROOT}/.devcontainer/.env"
+
+# Provide the banking-details encryption key without ever committing it.
+# Order: an exported MM_BANK_ENCRYPTION_KEY wins; otherwise reuse the key
+# already generated on this VM; otherwise generate one. The key is never
+# printed. Losing it makes stored banking details unreadable, so back up
+# .devcontainer/.env if the VM is rebuilt.
+ensure_bank_encryption_key() {
+  if [ -n "${MM_BANK_ENCRYPTION_KEY:-}" ]; then
+    echo "Using MM_BANK_ENCRYPTION_KEY from the environment."
+    return
+  fi
+  if [ -f "${COMPOSE_ENV_FILE}" ] && grep -q '^MM_BANK_ENCRYPTION_KEY=.' "${COMPOSE_ENV_FILE}"; then
+    echo "Using the bank encryption key already provisioned on this VM."
+    return
+  fi
+  echo "Generating a bank encryption key in .devcontainer/.env (mode 600)..."
+  local key
+  key="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+  (
+    umask 077
+    printf 'MM_BANK_ENCRYPTION_KEY=%s\n' "${key}" >>"${COMPOSE_ENV_FILE}"
+  )
+  chmod 600 "${COMPOSE_ENV_FILE}"
+}
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "Error: docker is not installed or not in PATH." >&2
@@ -17,25 +43,7 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
-# Generation of key
-SECRETS_DIR="${REPO_ROOT}/.devcontainer/secrets"
-BANK_ENV_FILE="${SECRETS_DIR}/bank.env"
-echo "[0/4] Ensuring bank key encryption key exists"
-if [ ! -f "${BANK_ENV_FILE}" ]; then
-    mkdir -p "${SECRETS_DIR}"
-    chmod 700 "${SECRETS_DIR}"
-    # Blocks access unless the user and groups
-    umask 077
-    if [ -n "${MM_BANK_ENCRYPTION_KEY:-}" ]; then
-      KEY="${MM_BANK_ENCRYPTION_KEY}"
-    else
-      KEY="$(openssl rand -base64 32)"
-    fi
-    printf 'MM_BANK_ENCRYPTION_KEY=%s\n' "${KEY}" > "${BANK_ENV_FILE}"
-    echo "Bank encryption key created."
-  else
-    echo "Bank encryption key already present, reusing it."
-  fi
+ensure_bank_encryption_key
 
 echo "[1/4] Starting Postgres and TigerBeetle..."
 docker compose -f "${COMPOSE_FILE}" up -d --build warchest-postgres-mm warchest-tigerbeetle

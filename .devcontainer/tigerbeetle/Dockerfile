@@ -1,4 +1,6 @@
-FROM ghcr.io/tigerbeetle/tigerbeetle:latest
+# Pinned to match github.com/tigerbeetle/tigerbeetle-go in money-module/go.mod.
+# Bump both together: client and server versions must stay compatible.
+FROM ghcr.io/tigerbeetle/tigerbeetle:0.17.9
 
 # Clear the inherited ENTRYPOINT
 ENTRYPOINT []
