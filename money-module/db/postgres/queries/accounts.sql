@@ -1,7 +1,7 @@
 -- name: CreateAccount :exec
-INSERT INTO account (id, account_type, account_name, owner_type, owner_id)
+INSERT INTO account (id, account_type, account_name, owner_type, owner_id, society_id)
 VALUES (
-    $1, $2, $3, $4, $5
+    $1, $2, $3, $4, $5, $6
 );
 
 -- name: ReadAccount :one

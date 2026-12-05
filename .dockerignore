@@ -15,3 +15,6 @@ frontend/dist
 
 # Misc
 *.md
+
+# Secrets must never enter a build context or image layer
+**/.env

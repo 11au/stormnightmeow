@@ -21,9 +21,9 @@ func (q *Queries) ArchiveAccount(ctx context.Context, id pgtype.UUID) error {
 }
 
 const createAccount = `-- name: CreateAccount :exec
-INSERT INTO account (id, account_type, account_name, owner_type, owner_id)
+INSERT INTO account (id, account_type, account_name, owner_type, owner_id, society_id)
 VALUES (
-    $1, $2, $3, $4, $5
+    $1, $2, $3, $4, $5, $6
 )
 `
 
@@ -33,6 +33,7 @@ type CreateAccountParams struct {
 	AccountName string
 	OwnerType   OwnerType
 	OwnerID     pgtype.UUID
+	SocietyID   pgtype.UUID
 }
 
 func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) error {
@@ -42,12 +43,13 @@ func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) er
 		arg.AccountName,
 		arg.OwnerType,
 		arg.OwnerID,
+		arg.SocietyID,
 	)
 	return err
 }
 
 const readAccount = `-- name: ReadAccount :one
-SELECT id, account_type, account_name, owner_type, owner_id, archived_at FROM account
+SELECT id, account_type, account_name, owner_type, owner_id, archived_at, society_id FROM account
 WHERE id = $1
 `
 
@@ -61,6 +63,7 @@ func (q *Queries) ReadAccount(ctx context.Context, id pgtype.UUID) (Account, err
 		&i.OwnerType,
 		&i.OwnerID,
 		&i.ArchivedAt,
+		&i.SocietyID,
 	)
 	return i, err
 }

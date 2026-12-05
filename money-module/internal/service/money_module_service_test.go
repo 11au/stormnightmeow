@@ -8,6 +8,8 @@ import (
 
 	db "money-module/db/postgres/generated"
 	constants "money-module/internal/config"
+	"money-module/internal/repository"
+	"money-module/internal/requestctx"
 	pb "warchest/protos/mm_pb"
 
 	"github.com/jackc/pgx/v5"
@@ -48,6 +50,7 @@ func (f *fakeAccountStore) CreateAccount(
 		AccountName: arg.AccountName,
 		OwnerType:   arg.OwnerType,
 		OwnerID:     arg.OwnerID,
+		SocietyID:   arg.SocietyID,
 	}
 	return nil
 }
@@ -179,48 +182,136 @@ func assertPanics(t *testing.T, fn func()) {
 	fn()
 }
 
-// --- Account CRUD Tests ---
+// --- Wallet CRUD Tests ---
 
-func TestCreateAccount(t *testing.T) {
+func fixedID(id [16]byte) func() [16]byte {
+	return func() [16]byte { return id }
+}
+
+type fakeSocietyReader map[[16]byte]repository.Society
+
+func (f fakeSocietyReader) GetSociety(_ context.Context, id [16]byte) (repository.Society, error) {
+	soc, ok := f[id]
+	if !ok {
+		return repository.Society{}, repository.ErrNotFound
+	}
+	return soc, nil
+}
+
+func TestCreateWallet(t *testing.T) {
 	ctx := context.Background()
-	id := testUUID(1)
+	id, owner, society := testUUID(1), testUUID(0x99), testUUID(0x50)
+	created := []tb.CreateAccountResult{{Status: tb.AccountCreated}}
 
-	t.Run("success", func(t *testing.T) {
+	t.Run("real account", func(t *testing.T) {
 		store := newFakeAccountStore()
-		tbClient := &fakeTBClient{
-			createAccountsRes: []tb.CreateAccountResult{
-				{Status: tb.AccountCreated},
-			},
-		}
-		svc := MoneyModuleService{Tb: tbClient, Queries: store}
+		tbClient := &fakeTBClient{createAccountsRes: created}
+		svc := MoneyModuleService{Tb: tbClient, Queries: store, NewID: fixedID(id)}
 
-		err := svc.CreateAccount(ctx, id, "Main Wallet", "USER", constants.ACCOUNT)
+		w, err := svc.CreateWallet(ctx, NewWallet{
+			Kind: constants.ACCOUNT, Name: " Main  Wallet ",
+			OwnerType: pb.OwnerType_USER, OwnerID: owner,
+		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if len(store.createdParams) != 1 {
-			t.Fatalf("expected 1 postgres insert, got %d", len(store.createdParams))
+		if w.ID != id || w.WalletType != pb.WalletType_ACCOUNT || w.Name != "Main Wallet" {
+			t.Fatalf("unexpected wallet: %+v", w)
 		}
-		if got := store.createdParams[0].AccountName; got != "Main Wallet" {
-			t.Errorf("expected AccountName 'Main Wallet', got %q", got)
+		p := store.createdParams[0]
+		if p.ID.Bytes != id || p.OwnerID.Bytes != owner || !p.OwnerID.Valid {
+			t.Fatalf("ids not persisted: %+v", p)
 		}
-		if len(tbClient.createdAccounts) != 1 {
-			t.Fatalf("expected 1 tb account, got %d", len(tbClient.createdAccounts))
+		if p.AccountType.AccountType != db.AccountTypeREAL || p.OwnerType != db.OwnerTypeUSER {
+			t.Fatalf("wrong types persisted: %+v", p)
+		}
+		if p.SocietyID.Valid {
+			t.Fatalf("society should be NULL")
 		}
 		acc := tbClient.createdAccounts[0]
-		if acc.ID != tb.BytesToUint128(id) {
-			t.Errorf("unexpected tigerbeetle account ID")
-		}
-		if acc.Ledger != constants.RealAccountLedger {
-			t.Errorf(
-				"expected ledger %d, got %d",
-				constants.RealAccountLedger,
-				acc.Ledger,
-			)
+		if acc.ID != tb.BytesToUint128(id) || acc.Ledger != constants.RealAccountLedger {
+			t.Fatalf("unexpected tigerbeetle account: %+v", acc)
 		}
 		wantFlags := tb.AccountFlags{DebitsMustNotExceedCredits: true}.ToUint16()
 		if acc.Flags != wantFlags {
 			t.Errorf("expected flags %d, got %d", wantFlags, acc.Flags)
+		}
+	})
+
+	t.Run("budget in society", func(t *testing.T) {
+		store := newFakeAccountStore()
+		tbClient := &fakeTBClient{createAccountsRes: created}
+		svc := MoneyModuleService{
+			Tb: tbClient, Queries: store, NewID: fixedID(id),
+			Societies: fakeSocietyReader{society: {ID: society, Name: "DevSoc"}},
+		}
+		w, err := svc.CreateWallet(ctx, NewWallet{
+			Kind: constants.BUDGET, Name: "Events", OwnerType: pb.OwnerType_ORG,
+			OwnerID: owner, SocietyID: society, HasSociety: true,
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if w.WalletType != pb.WalletType_BUDGET || !w.HasSociety || w.SocietyID != society {
+			t.Fatalf("unexpected wallet: %+v", w)
+		}
+		p := store.createdParams[0]
+		if p.AccountType.AccountType != db.AccountTypeVIRTUAL ||
+			p.OwnerType != db.OwnerTypeORGANISATION ||
+			p.SocietyID.Bytes != society || !p.SocietyID.Valid {
+			t.Fatalf("unexpected params: %+v", p)
+		}
+		if tbClient.createdAccounts[0].Ledger != constants.VirtualAccountLedger {
+			t.Fatalf("budget must live on the virtual ledger")
+		}
+	})
+
+	t.Run("rejections", func(t *testing.T) {
+		archived := testUUID(0x51)
+		svcFor := func() (MoneyModuleService, *fakeAccountStore) {
+			store := newFakeAccountStore()
+			return MoneyModuleService{
+				Tb: &fakeTBClient{createAccountsRes: created}, Queries: store, NewID: fixedID(id),
+				Societies: fakeSocietyReader{
+					society:  {ID: society},
+					archived: {ID: archived, Archived: true},
+				},
+			}, store
+		}
+		base := NewWallet{Kind: constants.ACCOUNT, Name: "x", OwnerType: pb.OwnerType_USER, OwnerID: owner}
+		cases := map[string]struct {
+			ctx  context.Context
+			edit func(*NewWallet)
+			want error
+		}{
+			"blank name":       {ctx, func(w *NewWallet) { w.Name = "  " }, ErrInvalidWalletName},
+			"zero owner":       {ctx, func(w *NewWallet) { w.OwnerID = [16]byte{} }, ErrInvalidOwner},
+			"bad owner type":   {ctx, func(w *NewWallet) { w.OwnerType = pb.OwnerType(9) }, ErrInvalidOwnerType},
+			"unknown society":  {ctx, func(w *NewWallet) { w.SocietyID, w.HasSociety = testUUID(0x52), true }, ErrSocietyNotFound},
+			"archived society": {ctx, func(w *NewWallet) { w.SocietyID, w.HasSociety = archived, true }, ErrSocietyArchived},
+			"scoped caller, other society": {
+				requestctx.WithCaller(ctx, requestctx.Caller{Actor: "a", SocietyID: archived, Scoped: true}),
+				func(w *NewWallet) { w.SocietyID, w.HasSociety = society, true },
+				ErrSocietyMismatch,
+			},
+			"scoped caller, no society": {
+				requestctx.WithCaller(ctx, requestctx.Caller{Actor: "a", SocietyID: society, Scoped: true}),
+				func(w *NewWallet) {},
+				ErrSocietyMismatch,
+			},
+		}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				svc, store := svcFor()
+				w := base
+				tc.edit(&w)
+				if _, err := svc.CreateWallet(tc.ctx, w); !errors.Is(err, tc.want) {
+					t.Fatalf("expected %v, got %v", tc.want, err)
+				}
+				if len(store.createdParams) != 0 {
+					t.Fatalf("nothing should be persisted")
+				}
+			})
 		}
 	})
 
@@ -230,7 +321,7 @@ func TestCreateAccount(t *testing.T) {
 		tbClient := &fakeTBClient{}
 		svc := MoneyModuleService{Tb: tbClient, Queries: store}
 
-		err := svc.CreateAccount(ctx, id, "Main", "USER", constants.ACCOUNT)
+		_, err := svc.CreateWallet(ctx, NewWallet{Name: "Main", OwnerID: owner})
 		if err == nil {
 			t.Fatalf("expected error, got nil")
 		}
@@ -239,73 +330,81 @@ func TestCreateAccount(t *testing.T) {
 		}
 	})
 
-	t.Run("tigerbeetle error propagated", func(t *testing.T) {
-		store := newFakeAccountStore()
-		tbClient := &fakeTBClient{createAccountsErr: errors.New("tb down")}
-		svc := MoneyModuleService{Tb: tbClient, Queries: store}
-
-		err := svc.CreateAccount(ctx, id, "Main", "USER", constants.ACCOUNT)
-		if err == nil {
-			t.Fatalf("expected error, got nil")
+	t.Run("tigerbeetle errors propagated", func(t *testing.T) {
+		for name, tbClient := range map[string]*fakeTBClient{
+			"transport": {createAccountsErr: errors.New("tb down")},
+			"status":    {createAccountsRes: []tb.CreateAccountResult{{Status: tb.AccountExists}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				svc := MoneyModuleService{Tb: tbClient, Queries: newFakeAccountStore()}
+				if _, err := svc.CreateWallet(ctx, NewWallet{Name: "Main", OwnerID: owner}); err == nil {
+					t.Fatalf("expected error, got nil")
+				}
+			})
 		}
 	})
 }
 
-func TestReadAccount(t *testing.T) {
+func TestReadWallet(t *testing.T) {
 	ctx := context.Background()
 	id := testUUID(1)
+	society := testUUID(0x50)
 
 	t.Run("success active user account", func(t *testing.T) {
 		store := newFakeAccountStore()
 		store.accounts[id] = makeAccount(id, db.AccountTypeREAL, false)
 		svc := MoneyModuleService{Queries: store}
 
-		ownerType, ownerID, _, name, isArchived, err :=
-			svc.ReadAccount(ctx, id, constants.ACCOUNT)
+		w, err := svc.ReadWallet(ctx, id)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if ownerType != pb.OwnerType_USER {
-			t.Errorf("expected USER, got %v", ownerType)
+		if w.OwnerType != pb.OwnerType_USER || w.Name != "test-account" ||
+			w.Archived || w.WalletType != pb.WalletType_ACCOUNT || w.ID != id {
+			t.Fatalf("unexpected wallet: %+v", w)
 		}
-		if name != "test-account" {
-			t.Errorf("expected 'test-account', got %q", name)
-		}
-		if isArchived {
-			t.Errorf("expected isArchived=false")
-		}
-		if len(ownerID.GetValue()) != 16 {
-			t.Errorf("expected 16-byte ownerID, got %d", len(ownerID.GetValue()))
+		if w.OwnerID != testUUID(0x99) {
+			t.Errorf("unexpected owner id")
 		}
 	})
 
-	t.Run("success archived org account", func(t *testing.T) {
+	t.Run("archived org budget", func(t *testing.T) {
 		store := newFakeAccountStore()
-		acc := makeAccount(id, db.AccountTypeREAL, true)
+		acc := makeAccount(id, db.AccountTypeVIRTUAL, true)
 		acc.OwnerType = db.OwnerTypeORGANISATION
 		store.accounts[id] = acc
 		svc := MoneyModuleService{Queries: store}
 
-		ownerType, _, _, _, isArchived, err :=
-			svc.ReadAccount(ctx, id, constants.ACCOUNT)
+		w, err := svc.ReadWallet(ctx, id)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if ownerType != pb.OwnerType_ORG {
-			t.Errorf("expected ORG, got %v", ownerType)
-		}
-		if !isArchived {
-			t.Errorf("expected isArchived=true")
+		if w.OwnerType != pb.OwnerType_ORG || !w.Archived || w.WalletType != pb.WalletType_BUDGET {
+			t.Fatalf("unexpected wallet: %+v", w)
 		}
 	})
 
-	t.Run("not found returns error", func(t *testing.T) {
+	t.Run("not found", func(t *testing.T) {
+		svc := MoneyModuleService{Queries: newFakeAccountStore()}
+		if _, err := svc.ReadWallet(ctx, id); !errors.Is(err, ErrAccountNotFound) {
+			t.Fatalf("expected ErrAccountNotFound, got %v", err)
+		}
+	})
+
+	t.Run("society isolation", func(t *testing.T) {
 		store := newFakeAccountStore()
+		acc := makeAccount(id, db.AccountTypeREAL, false)
+		acc.SocietyID = pgtype.UUID{Bytes: society, Valid: true}
+		store.accounts[id] = acc
 		svc := MoneyModuleService{Queries: store}
 
-		_, _, _, _, _, err := svc.ReadAccount(ctx, id, constants.ACCOUNT)
-		if !errors.Is(err, pgx.ErrNoRows) {
-			t.Fatalf("expected pgx.ErrNoRows, got %v", err)
+		own := requestctx.WithCaller(ctx, requestctx.Caller{Actor: "a", SocietyID: society, Scoped: true})
+		if w, err := svc.ReadWallet(own, id); err != nil || w.SocietyID != society || !w.HasSociety {
+			t.Fatalf("own society: %+v, %v", w, err)
+		}
+		other := requestctx.WithCaller(ctx, requestctx.Caller{Actor: "a", SocietyID: testUUID(0x51), Scoped: true})
+		if _, err := svc.ReadWallet(other, id); !errors.Is(err, ErrAccountNotFound) {
+			t.Fatalf("other society must look like not found, got %v", err)
 		}
 	})
 
@@ -317,12 +416,12 @@ func TestReadAccount(t *testing.T) {
 		svc := MoneyModuleService{Queries: store}
 
 		assertPanics(t, func() {
-			_, _, _, _, _, _ = svc.ReadAccount(ctx, id, constants.ACCOUNT)
+			_, _ = svc.ReadWallet(ctx, id)
 		})
 	})
 }
 
-func TestArchiveAccount(t *testing.T) {
+func TestArchiveWallet(t *testing.T) {
 	ctx := context.Background()
 	id := testUUID(1)
 
@@ -331,21 +430,34 @@ func TestArchiveAccount(t *testing.T) {
 		store.accounts[id] = makeAccount(id, db.AccountTypeREAL, false)
 		svc := MoneyModuleService{Queries: store}
 
-		if err := svc.ArchiveAccount(ctx, id); err != nil {
+		w, err := svc.ArchiveWallet(ctx, id)
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !store.accounts[id].ArchivedAt.Valid {
+		if !w.Archived || !store.accounts[id].ArchivedAt.Valid {
 			t.Errorf("expected account to be marked archived")
 		}
 	})
 
 	t.Run("error propagated", func(t *testing.T) {
 		store := newFakeAccountStore()
+		store.accounts[id] = makeAccount(id, db.AccountTypeREAL, false)
 		store.archiveErr = errors.New("archive failed")
 		svc := MoneyModuleService{Queries: store}
 
-		if err := svc.ArchiveAccount(ctx, id); err == nil {
+		if _, err := svc.ArchiveWallet(ctx, id); err == nil {
 			t.Fatalf("expected error, got nil")
+		}
+	})
+
+	t.Run("missing wallet is not archived", func(t *testing.T) {
+		store := newFakeAccountStore()
+		svc := MoneyModuleService{Queries: store}
+		if _, err := svc.ArchiveWallet(ctx, id); !errors.Is(err, ErrAccountNotFound) {
+			t.Fatalf("expected ErrAccountNotFound, got %v", err)
+		}
+		if len(store.archivedIDs) != 0 {
+			t.Fatalf("archive must not run for a missing wallet")
 		}
 	})
 }

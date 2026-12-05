@@ -146,6 +146,7 @@ type Account struct {
 	OwnerType   OwnerType
 	OwnerID     pgtype.UUID
 	ArchivedAt  pgtype.Timestamptz
+	SocietyID   pgtype.UUID
 }
 
 type Transfer struct {

@@ -23,6 +23,13 @@ services:
       - devsoc-network
     volumes:
       - tigerbeetle_data:/data
+    environment:
+      TIGERBEETLE_CACHE_GRID: "${TIGERBEETLE_CACHE_GRID:-256MiB}"
+    # Production mode locks its memory; allow it so pages are never swapped out.
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     security_opt:
       - seccomp:unconfined
 

@@ -29,13 +29,13 @@ message RootPaymentRequest {
 message PaymentResponse {
   UUID transaction_id = 1;
   Status status = 2;
-} 
+}
 
 message SendRequest {
   UUID payer_id = 1;
   UUID payee_id = 2;
   uint64 amount = 3;
-} 
+}
 
 message SendResponse {
   UUID transaction_id = 1;
@@ -44,6 +44,10 @@ message SendResponse {
 
 message TransfersRequest {
   UUID id = 1;
+}
+
+message SocietyTransfersRequest {
+  UUID society_id = 1;
 }
 
 message Transfer {
@@ -55,6 +59,24 @@ message Transfer {
 
 message TransfersResponse {
   repeated Transfer transfers = 1;
+}
+
+message Society {
+  UUID id = 1;
+  string name = 2;
+  bool is_archived = 3;
+}
+
+message CreateSocietyRequest {
+  string name = 1;
+}
+
+message ReadSocietyRequest {
+  UUID id = 1;
+}
+
+message ArchiveSocietyRequest {
+  UUID id = 1;
 }
 
 enum OwnerType {
@@ -74,6 +96,7 @@ message WalletDetailsResponse {
   WalletType wallet_type = 4;
   string wallet_name = 5;
   bool is_archived = 6;
+  UUID society_id = 7;
 }
 
 message GetWalletDetailsRequest {
@@ -88,12 +111,14 @@ message CreateAccountRequest {
   OwnerType owner_type = 1;
   UUID owner_id = 2;
   string budget_name = 3;
+  UUID society_id = 4;
 }
 
 message CreateBudgetRequest {
   OwnerType owner_type = 1;
   UUID owner_id = 2;
   string budget_name = 3;
+  UUID society_id = 4;
 }
 
 message UpdateAccountRequest {
@@ -110,7 +135,45 @@ message UpdateBudgetRequest {
   string wallet_name = 4;
 }
 
+// Banking details are only ever attached to real accounts. Plaintext values
+// exist only in transit; the server encrypts them before they reach Postgres.
+message CreateBankDetailsRequest {
+  UUID account_id = 1;
+  string bsb = 2;            // 6 digits, e.g. "062-000" or "062000"
+  string account_number = 3; // 6-9 digits
+  string account_holder_name = 4;
+}
+
+message ReadBankDetailsRequest {
+  UUID account_id = 1;
+}
+
+message UpdateBankDetailsRequest {
+  UUID account_id = 1;
+  string bsb = 2;
+  string account_number = 3;
+  string account_holder_name = 4;
+}
+
+// Permanently erases the banking details for an account (APP 11.2).
+// Ledger history in TigerBeetle is untouched.
+message ArchiveBankDetailsRequest {
+  UUID account_id = 1;
+}
+
+message BankDetailsResponse {
+  UUID account_id = 1;
+  string bsb = 2;
+  string masked_account_number = 3; // e.g. "****5678" (last 4 digits only)
+  string account_holder_name = 4;
+}
+
 service MoneyModule {
+  // Society routes
+  rpc CreateSociety(CreateSocietyRequest) returns (Society);
+  rpc ReadSociety(ReadSocietyRequest) returns (Society);
+  rpc ArchiveSociety(ArchiveSocietyRequest) returns (Society);
+
   // Metadata only routes
   rpc CreateAccount(CreateAccountRequest) returns (WalletDetailsResponse);
   rpc ReadAccount(GetWalletDetailsRequest) returns (WalletDetailsResponse);
@@ -121,6 +184,12 @@ service MoneyModule {
   rpc UpdateBudget(UpdateBudgetRequest) returns (WalletDetailsResponse);
   rpc ArchiveBudget(ArchiveWalletRequest) returns (WalletDetailsResponse);
 
+  // Banking information routes (real accounts only)
+  rpc CreateBankDetails(CreateBankDetailsRequest) returns (BankDetailsResponse);
+  rpc ReadBankDetails(ReadBankDetailsRequest) returns (BankDetailsResponse);
+  rpc UpdateBankDetails(UpdateBankDetailsRequest) returns (BankDetailsResponse);
+  rpc ArchiveBankDetails(ArchiveBankDetailsRequest) returns (google.protobuf.Empty);
+
   // Money routes
   rpc PayAccountFromBudget (PaymentRequest) returns (PaymentResponse);
   rpc PayBudgetFromAccount (PaymentRequest) returns (PaymentResponse);
@@ -129,5 +198,5 @@ service MoneyModule {
   rpc SendBetweenBudgets (SendRequest) returns (SendResponse);
   rpc GetAccountTransfers (TransfersRequest) returns (TransfersResponse);
   rpc GetBudgetTransfers (TransfersRequest) returns (TransfersResponse);
-  rpc GetSocietyTransfers (google.protobuf.Empty) returns (TransfersResponse);
+  rpc GetSocietyTransfers (SocietyTransfersRequest) returns (TransfersResponse);
 }

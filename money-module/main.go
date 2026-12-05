@@ -2,15 +2,21 @@ package main
 
 import (
 	ctx "context"
+	"errors"
 	"fmt"
 	"log"
+	"log/slog"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	constants "money-module/internal/config"
 	handlers "money-module/internal/grpc"
+	"money-module/internal/logging"
+	"money-module/internal/repository"
+	"money-module/internal/security/fieldcrypt"
 	service "money-module/internal/service"
 
 	pb "warchest/protos/mm_pb"
@@ -82,7 +88,9 @@ func init_tb() (tb.Client, error) {
 }
 
 func main() {
-	grpcServer := grpc.NewServer()
+	logger := logging.New(os.Stdout, slog.LevelInfo)
+	slog.SetDefault(logger) // also routes the standard "log" package through redaction
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(handlers.UnaryInterceptor(logger)))
 
 	initCtx, cancel := ctx.WithTimeout(ctx.Background(), 10*time.Second)
 	defer cancel()
@@ -107,13 +115,41 @@ func main() {
 	}
 	defer tbClient.Close()
 
-	service := &service.MoneyModuleService{
-		Tb: tbClient,
-		Pg: dbPool,
+	requireScope, err := boolEnv("MM_REQUIRE_SOCIETY_SCOPE")
+	if err != nil {
+		log.Fatalf("Invalid MM_REQUIRE_SOCIETY_SCOPE: %v", err)
 	}
 
+	// Bank details are only served when the encryption key is configured;
+	// without it those routes return Unavailable and nothing is stored.
+	var bankCipher service.FieldCipher
+	if c, err := fieldcrypt.NewFromEnv(); err == nil {
+		bankCipher = c
+	} else if errors.Is(err, fieldcrypt.ErrKeyMissing) {
+		slog.Warn("bank details disabled: encryption key not configured",
+			"env", fieldcrypt.KeyEnvVar)
+	} else {
+		log.Fatalf("Invalid %s: %v", fieldcrypt.KeyEnvVar, err)
+	}
+
+	store := repository.NewStore(dbPool)
+
 	handler := &handlers.MoneyModuleHandler{
-		Svc: service,
+		Svc: &service.MoneyModuleService{
+			Tb:        tbClient,
+			Pg:        dbPool,
+			Societies: store,
+		},
+		Societies: &service.SocietyService{
+			Store:               store,
+			Tb:                  tbClient,
+			RequireSocietyScope: requireScope,
+		},
+		BankDetails: &service.BankDetailsService{
+			Store:               store,
+			Cipher:              bankCipher,
+			RequireSocietyScope: requireScope,
+		},
 	}
 	pb.RegisterMoneyModuleServer(grpcServer, handler)
 
@@ -131,4 +167,12 @@ func main() {
 	if err = grpcServer.Serve(lis); err != nil {
 		log.Fatalf("gRPC server failed: %v", err)
 	}
+}
+
+func boolEnv(name string) (bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return false, nil
+	}
+	return strconv.ParseBool(raw)
 }
