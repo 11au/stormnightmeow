@@ -414,16 +414,21 @@ func TestReadWallet(t *testing.T) {
 		}
 	})
 
-	t.Run("unsupported owner type panics", func(t *testing.T) {
-		store := newFakeAccountStore()
-		acc := makeAccount(id, db.AccountTypeREAL, false)
-		acc.OwnerType = db.OwnerTypePLATFORM
-		store.accounts[id] = acc
-		svc := MoneyModuleService{Queries: store}
+	t.Run("system account reported as not found, never panics", func(t *testing.T) {
+		// A PLATFORM/WORLD system account is reachable by its seeded id.
+		// Reading it must not crash the server (no panic); it is reported
+		// as not found like any non-user wallet.
+		for _, ot := range []db.OwnerType{db.OwnerTypePLATFORM, db.OwnerTypeWORLD} {
+			store := newFakeAccountStore()
+			acc := makeAccount(id, db.AccountTypeREAL, false)
+			acc.OwnerType = ot
+			store.accounts[id] = acc
+			svc := MoneyModuleService{Queries: store}
 
-		assertPanics(t, func() {
-			_, _ = svc.ReadWallet(ctx, id)
-		})
+			if _, err := svc.ReadWallet(ctx, id); !errors.Is(err, ErrAccountNotFound) {
+				t.Fatalf("owner_type %s: expected ErrAccountNotFound, got %v", ot, err)
+			}
+		}
 	})
 }
 

@@ -222,15 +222,18 @@ func toDBOwnerType(t pb.OwnerType) (db.OwnerType, error) {
 	}
 }
 
-// helper to convert from repo type -> handler type
-func toProtoOwnerType(t db.OwnerType) pb.OwnerType {
+// toProtoOwnerType maps a stored owner type to the API enum. System accounts
+// (PLATFORM, WORLD) have no API representation; ok is false for them. Since
+// owner_type comes from stored data that a request can reach by id, callers
+// return an error rather than letting an unexpected value panic.
+func toProtoOwnerType(t db.OwnerType) (pb.OwnerType, bool) {
 	switch t {
 	case db.OwnerTypeUSER:
-		return pb.OwnerType_USER
+		return pb.OwnerType_USER, true
 	case db.OwnerTypeORGANISATION:
-		return pb.OwnerType_ORG
+		return pb.OwnerType_ORG, true
 	default:
-		panic("unsupported owner type: " + t)
+		return pb.OwnerType_USER, false
 	}
 }
 
@@ -252,6 +255,14 @@ func (MMS MoneyModuleService) ReadWallet(
 		return WalletDetails{}, ErrAccountNotFound
 	}
 
+	ownerType, ok := toProtoOwnerType(account.OwnerType)
+	if !ok {
+		// A PLATFORM/WORLD system account (e.g. a liquidity pool), reachable
+		// by its seeded id. It is not a user-facing wallet: report not found
+		// rather than leaking its existence or failing the request.
+		return WalletDetails{}, ErrAccountNotFound
+	}
+
 	walletType := pb.WalletType_ACCOUNT
 	if account.AccountType.Valid && account.AccountType.AccountType == db.AccountTypeVIRTUAL {
 		walletType = pb.WalletType_BUDGET
@@ -259,7 +270,7 @@ func (MMS MoneyModuleService) ReadWallet(
 	return WalletDetails{
 		ID:         id,
 		Name:       account.AccountName,
-		OwnerType:  toProtoOwnerType(account.OwnerType),
+		OwnerType:  ownerType,
 		OwnerID:    account.OwnerID.Bytes,
 		WalletType: walletType,
 		SocietyID:  account.SocietyID.Bytes,

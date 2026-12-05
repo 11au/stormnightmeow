@@ -91,7 +91,13 @@ func init_tb() (tb.Client, error) {
 func main() {
 	logger := logging.New(os.Stdout, slog.LevelInfo)
 	slog.SetDefault(logger) // also routes the standard "log" package through redaction
-	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(handlers.UnaryInterceptor(logger)))
+	// RecoveryInterceptor is outermost so a panic in any handler (or in the
+	// logging/metadata interceptor) becomes an INTERNAL error for that one
+	// request instead of crashing the whole process.
+	grpcServer := grpc.NewServer(grpc.ChainUnaryInterceptor(
+		handlers.RecoveryInterceptor(logger),
+		handlers.UnaryInterceptor(logger),
+	))
 
 	initCtx, cancel := ctx.WithTimeout(ctx.Background(), 10*time.Second)
 	defer cancel()
