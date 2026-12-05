@@ -1,10 +1,10 @@
 package service
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -134,28 +134,61 @@ func (s *SocietyService) Transfers(ctx context.Context, id [16]byte) ([]tb.Trans
 	if err != nil {
 		return nil, err
 	}
+	transfers := mergeNewest(batches)
+
+	recordOutcome(ctx, s.Store, newAuditEntry(caller, actionSocietyTransfers,
+		resourceSociety, id, id, true, repository.OutcomeSuccess))
+	return transfers, nil
+}
+
+// mergeNewest merges per-account transfer batches into the newest
+// societyTransfersLimit transfers overall, deduplicating by id (a transfer
+// between two accounts of the same society appears once). It keeps at most
+// societyTransfersLimit transfer structs in memory regardless of how many
+// accounts the society has, so a large society cannot exhaust RAM.
+func mergeNewest(batches [][]tb.Transfer) []tb.Transfer {
 	seen := make(map[tb.Uint128]struct{})
-	var transfers []tb.Transfer
+	h := make(transferMinHeap, 0, societyTransfersLimit)
 	for _, batch := range batches {
 		for _, t := range batch {
 			if _, dup := seen[t.ID]; dup {
 				continue
 			}
 			seen[t.ID] = struct{}{}
-			transfers = append(transfers, t)
+			switch {
+			case h.Len() < societyTransfersLimit:
+				heap.Push(&h, t)
+			case t.Timestamp > h[0].Timestamp:
+				// Heap is full and t is newer than the oldest kept: replace.
+				h[0] = t
+				heap.Fix(&h, 0)
+			}
 		}
 	}
-
-	sort.Slice(transfers, func(i, j int) bool {
-		return transfers[i].Timestamp > transfers[j].Timestamp
-	})
-	if len(transfers) > societyTransfersLimit {
-		transfers = transfers[:societyTransfersLimit]
+	// Drain the min-heap into newest-first order.
+	out := make([]tb.Transfer, h.Len())
+	for i := len(out) - 1; i >= 0; i-- {
+		out[i] = heap.Pop(&h).(tb.Transfer)
 	}
+	return out
+}
 
-	recordOutcome(ctx, s.Store, newAuditEntry(caller, actionSocietyTransfers,
-		resourceSociety, id, id, true, repository.OutcomeSuccess))
-	return transfers, nil
+// transferMinHeap is a min-heap on Timestamp: its root is the oldest kept
+// transfer, the first to be evicted once the heap is full.
+type transferMinHeap []tb.Transfer
+
+func (h transferMinHeap) Len() int           { return len(h) }
+func (h transferMinHeap) Less(i, j int) bool { return h[i].Timestamp < h[j].Timestamp }
+func (h transferMinHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+
+func (h *transferMinHeap) Push(x any) { *h = append(*h, x.(tb.Transfer)) }
+
+func (h *transferMinHeap) Pop() any {
+	old := *h
+	n := len(old)
+	x := old[n-1]
+	*h = old[:n-1]
+	return x
 }
 
 // fetchAccountTransfers queries every account concurrently. The shared

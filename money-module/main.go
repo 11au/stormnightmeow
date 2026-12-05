@@ -142,13 +142,15 @@ func main() {
 	store := repository.NewStore(dbPool)
 	// Account and society metadata are read on almost every request but only
 	// written on create/archive, so they sit behind in-process write-through
-	// caches. Postgres stays the source of truth. Bank details are never
-	// cached: every read must be audited.
+	// caches. Postgres stays the source of truth. The account cache is shared
+	// so bank-details authorization reads from it too. The encrypted bank_details
+	// row itself is never cached: every read must be audited.
+	accountStore := service.NewCachedAccountStore(db.New(dbPool), service.DefaultAccountCacheEntries)
 	societies := service.NewCachedSocietyStore(store, service.DefaultSocietyCacheEntries)
 	moneyModule := &service.MoneyModuleService{
 		Tb:        tbClient,
 		Pg:        dbPool,
-		Queries:   service.NewCachedAccountStore(db.New(dbPool), service.DefaultAccountCacheEntries),
+		Queries:   accountStore,
 		Societies: societies,
 	}
 	if err := moneyModule.WarmSystemAccounts(initCtx); err != nil {
@@ -163,7 +165,7 @@ func main() {
 			RequireSocietyScope: requireScope,
 		},
 		BankDetails: &service.BankDetailsService{
-			Store:               store,
+			Store:               service.NewCachedBankStore(store, accountStore),
 			Cipher:              bankCipher,
 			RequireSocietyScope: requireScope,
 		},

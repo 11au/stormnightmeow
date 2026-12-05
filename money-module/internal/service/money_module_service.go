@@ -18,6 +18,10 @@ import (
 	tb "github.com/tigerbeetle/tigerbeetle-go"
 )
 
+// accountTransfersLimit caps one account/budget transfer-history response.
+// 8189 is TigerBeetle's maximum reply size for this query.
+const accountTransfersLimit = 8189
+
 // AccountStore is the subset of the sqlc queries the service uses, so tests
 // can substitute a fake.
 type AccountStore interface {
@@ -489,10 +493,14 @@ func (MMS MoneyModuleService) getAccountTransfers(
 
 	transfers, err := MMS.Tb.GetAccountTransfers(tb.AccountFilter{
 		AccountID: tb.BytesToUint128(id),
-		Limit:     8189,
+		Limit:     accountTransfersLimit,
+		// Reversed returns the newest transfers first. Without it the oldest
+		// come first, so once an account passes the limit its most recent
+		// transfers are silently dropped from the response.
 		Flags: tb.AccountFilterFlags{
-			Debits:  true,
-			Credits: true,
+			Debits:   true,
+			Credits:  true,
+			Reversed: true,
 		}.ToUint32(),
 	})
 	if err != nil {

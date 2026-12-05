@@ -11,6 +11,7 @@ import (
 	constants "money-module/internal/config"
 	"money-module/internal/repository"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
@@ -155,4 +156,50 @@ func (MMS MoneyModuleService) WarmSystemAccounts(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// cachedBankStore serves bank-details authorization (the account scope) from
+// the shared account cache instead of a separate Postgres query. Account
+// scope is ordinary metadata that payments already cache; it is not banking
+// data, so caching it is safe.
+//
+// The encrypted bank_details row itself is deliberately NOT cached:
+//   - every read must still write an audit row, so a row cache could not make
+//     reads cheaper on their mandatory round trip; and
+//   - ArchiveSociety purges bank_details in bulk SQL, which a service-level
+//     row cache would not observe, so it could serve data that was erased for
+//     privacy (APP 11.2).
+type cachedBankStore struct {
+	BankDetailsStore              // create/read/update/delete + audit pass through
+	accounts         AccountStore // shared cached account store; serves scope
+}
+
+// NewCachedBankStore wraps inner so GetAccountScope is answered from the
+// shared account cache. Pass the same AccountStore the payment path uses.
+func NewCachedBankStore(inner BankDetailsStore, accounts AccountStore) BankDetailsStore {
+	return &cachedBankStore{BankDetailsStore: inner, accounts: accounts}
+}
+
+func (s *cachedBankStore) GetAccountScope(
+	ctx context.Context,
+	id [16]byte,
+) (repository.AccountScope, error) {
+	acc, err := s.accounts.ReadAccount(ctx, pgtype.UUID{Bytes: id, Valid: true})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return repository.AccountScope{}, repository.ErrNotFound
+	}
+	if err != nil {
+		return repository.AccountScope{}, err
+	}
+	typ := string(db.AccountTypeREAL)
+	if acc.AccountType.Valid && acc.AccountType.AccountType == db.AccountTypeVIRTUAL {
+		typ = string(db.AccountTypeVIRTUAL)
+	}
+	return repository.AccountScope{
+		ID:         id,
+		Type:       typ,
+		SocietyID:  acc.SocietyID.Bytes,
+		HasSociety: acc.SocietyID.Valid,
+		Archived:   acc.ArchivedAt.Valid,
+	}, nil
 }
