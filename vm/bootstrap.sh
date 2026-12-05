@@ -8,6 +8,21 @@ INIT_SQL="${SCRIPT_DIR}/init_db.sql"
 MM_PORT="${MM_PORT:-6767}"
 # Compose reads this file for variable substitution on every run.
 COMPOSE_ENV_FILE="${REPO_ROOT}/.devcontainer/.env"
+DEFAULT_UPSTREAM_TLS_ADDR="stormnight-laptop.tailda66c2.ts.net:443"
+
+# Resolve whether we are running in TLS proxy offload mode (VM default) or
+# full local-stack mode (when MM_UPSTREAM_TLS_ADDR is explicitly empty).
+resolve_upstream_tls_addr() {
+  if [ "${MM_UPSTREAM_TLS_ADDR+x}" = "x" ]; then
+    printf '%s' "${MM_UPSTREAM_TLS_ADDR}"
+    return
+  fi
+  if [ -f "${COMPOSE_ENV_FILE}" ] && grep -q '^MM_UPSTREAM_TLS_ADDR=' "${COMPOSE_ENV_FILE}"; then
+    grep '^MM_UPSTREAM_TLS_ADDR=' "${COMPOSE_ENV_FILE}" | tail -n 1 | cut -d= -f2-
+    return
+  fi
+  printf '%s' "${DEFAULT_UPSTREAM_TLS_ADDR}"
+}
 
 # Provide the banking-details encryption key without ever committing it.
 # Order: an exported MM_BANK_ENCRYPTION_KEY wins; otherwise reuse the key
@@ -43,30 +58,37 @@ if ! docker compose version >/dev/null 2>&1; then
   exit 1
 fi
 
-ensure_bank_encryption_key
+UPSTREAM_TLS_ADDR="$(resolve_upstream_tls_addr)"
 
-echo "[1/4] Starting Postgres and TigerBeetle..."
-docker compose -f "${COMPOSE_FILE}" up -d --build warchest-postgres-mm warchest-tigerbeetle
+if [ -n "${UPSTREAM_TLS_ADDR}" ]; then
+  echo "[1/1] Building and starting money_module TLS proxy -> ${UPSTREAM_TLS_ADDR}..."
+  docker compose -f "${COMPOSE_FILE}" up -d --build money_module
+else
+  ensure_bank_encryption_key
 
-echo "[2/4] Waiting for Postgres to become ready..."
-for i in $(seq 1 30); do
-  if docker compose -f "${COMPOSE_FILE}" exec -T warchest-postgres-mm \
-    pg_isready -h 127.0.0.1 -U postgres -d money_module >/dev/null 2>&1; then
-    break
-  fi
-  if [ "$i" -eq 30 ]; then
-    echo "Error: Postgres did not become ready in time." >&2
-    exit 1
-  fi
-  sleep 1
-done
+  echo "[1/4] Starting Postgres and TigerBeetle..."
+  docker compose -f "${COMPOSE_FILE}" --profile local up -d --build warchest-postgres-mm warchest-tigerbeetle
 
-echo "[3/4] Initializing Postgres schema and seeding system accounts..."
-docker compose -f "${COMPOSE_FILE}" exec -T warchest-postgres-mm \
-  psql -h 127.0.0.1 -U postgres -d money_module -v ON_ERROR_STOP=1 < "${INIT_SQL}"
+  echo "[2/4] Waiting for Postgres to become ready..."
+  for i in $(seq 1 30); do
+    if docker compose -f "${COMPOSE_FILE}" --profile local exec -T warchest-postgres-mm \
+      pg_isready -h 127.0.0.1 -U postgres -d money_module >/dev/null 2>&1; then
+      break
+    fi
+    if [ "$i" -eq 30 ]; then
+      echo "Error: Postgres did not become ready in time." >&2
+      exit 1
+    fi
+    sleep 1
+  done
 
-echo "[4/4] Building and starting money_module..."
-docker compose -f "${COMPOSE_FILE}" up -d --build money_module
+  echo "[3/4] Initializing Postgres schema and seeding system accounts..."
+  docker compose -f "${COMPOSE_FILE}" --profile local exec -T warchest-postgres-mm \
+    psql -h 127.0.0.1 -U postgres -d money_module -v ON_ERROR_STOP=1 < "${INIT_SQL}"
+
+  echo "[4/4] Building and starting money_module..."
+  docker compose -f "${COMPOSE_FILE}" --profile local up -d --build money_module
+fi
 
 echo "Waiting for money_module gRPC server on port ${MM_PORT}..."
 for i in $(seq 1 30); do

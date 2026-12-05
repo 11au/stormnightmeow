@@ -1,6 +1,8 @@
 services:
   warchest-postgres-mm:
     image: postgres:18-alpine
+    profiles:
+      - local
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
@@ -19,6 +21,8 @@ services:
     build:
       context: ./tigerbeetle
       dockerfile: Dockerfile
+    profiles:
+      - local
     networks:
       - devsoc-network
     volumes:
@@ -38,22 +42,20 @@ services:
       context: ..
       dockerfile: money-module/Dockerfile
     ports:
-      - "6767:6767"
+      - "${MM_HOST_PORT:-6767}:6767"
     env_file:
-      - ./secrets/bank.env
+      - path: ./secrets/bank.env
+        required: false
     environment:
       MM_BANK_ENCRYPTION_KEY: "${MM_BANK_ENCRYPTION_KEY:-}"
       MM_REQUIRE_SOCIETY_SCOPE: "${MM_REQUIRE_SOCIETY_SCOPE:-false}"
-      MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable"
+      MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable&pool_max_conns=64"
       TIGERBEETLE_ADDRESS: "warchest-tigerbeetle:3000"
       MM_PORT: 6767
+      GOMEMLIMIT: "${GOMEMLIMIT:-600MiB}"
+      MM_UPSTREAM_TLS_ADDR: "${MM_UPSTREAM_TLS_ADDR-stormnight-laptop.tailda66c2.ts.net:443}"
     networks:
       - devsoc-network
-    depends_on:
-      warchest-postgres-mm:
-        condition: service_healthy
-      warchest-tigerbeetle:
-        condition: service_started
     security_opt:
       - seccomp:unconfined
     restart: on-failure

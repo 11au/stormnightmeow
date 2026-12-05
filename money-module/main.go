@@ -8,14 +8,17 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	db "money-module/db/postgres/generated"
 	constants "money-module/internal/config"
 	handlers "money-module/internal/grpc"
 	"money-module/internal/logging"
+	"money-module/internal/proxy"
 	"money-module/internal/repository"
 	"money-module/internal/security/fieldcrypt"
 	service "money-module/internal/service"
@@ -91,6 +94,21 @@ func init_tb() (tb.Client, error) {
 func main() {
 	logger := logging.New(os.Stdout, slog.LevelInfo)
 	slog.SetDefault(logger) // also routes the standard "log" package through redaction
+
+	port := os.Getenv("MM_PORT")
+	if port == "" {
+		port = "6767"
+	}
+
+	if upstream := strings.TrimSpace(os.Getenv("MM_UPSTREAM_TLS_ADDR")); upstream != "" {
+		sigCtx, stop := signal.NotifyContext(ctx.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := proxy.ServeTLS(sigCtx, ":"+port, upstream, logger); err != nil {
+			log.Fatalf("Upstream TLS proxy failed: %v", err)
+		}
+		return
+	}
+
 	// RecoveryInterceptor is outermost so a panic in any handler (or in the
 	// logging/metadata interceptor) becomes an INTERNAL error for that one
 	// request instead of crashing the whole process.
@@ -170,11 +188,6 @@ func main() {
 		},
 	}
 	pb.RegisterMoneyModuleServer(grpcServer, handler)
-
-	port := os.Getenv("MM_PORT")
-	if port == "" {
-		port = "6767"
-	}
 
 	lis, err := net.Listen("tcp", ":"+port)
 	if err != nil {

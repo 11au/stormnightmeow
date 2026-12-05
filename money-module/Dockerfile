@@ -27,6 +27,10 @@ RUN CGO_ENABLED=1 go build -ldflags="-s -w" -trimpath -o /app/bin/money-module .
 # self-contained.
 FROM debian:bookworm-slim
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # Run as a non-root user. This container holds no persistent data (Postgres and
 # TigerBeetle own the volumes), so there are no file ownership concerns.
 RUN useradd --uid 10001 --system --no-create-home --shell /usr/sbin/nologin moneymodule
