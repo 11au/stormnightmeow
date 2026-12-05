@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	db "money-module/db/postgres/generated"
 	constants "money-module/internal/config"
 	handlers "money-module/internal/grpc"
 	"money-module/internal/logging"
@@ -133,15 +134,25 @@ func main() {
 	}
 
 	store := repository.NewStore(dbPool)
+	// Account and society metadata are read on almost every request but only
+	// written on create/archive, so they sit behind in-process write-through
+	// caches. Postgres stays the source of truth. Bank details are never
+	// cached: every read must be audited.
+	societies := service.NewCachedSocietyStore(store, service.DefaultSocietyCacheEntries)
+	moneyModule := &service.MoneyModuleService{
+		Tb:        tbClient,
+		Pg:        dbPool,
+		Queries:   service.NewCachedAccountStore(db.New(dbPool), service.DefaultAccountCacheEntries),
+		Societies: societies,
+	}
+	if err := moneyModule.WarmSystemAccounts(initCtx); err != nil {
+		slog.Warn("system accounts not loaded; run vm/init_db.sql", "err", err)
+	}
 
 	handler := &handlers.MoneyModuleHandler{
-		Svc: &service.MoneyModuleService{
-			Tb:        tbClient,
-			Pg:        dbPool,
-			Societies: store,
-		},
+		Svc: moneyModule,
 		Societies: &service.SocietyService{
-			Store:               store,
+			Store:               societies,
 			Tb:                  tbClient,
 			RequireSocietyScope: requireScope,
 		},

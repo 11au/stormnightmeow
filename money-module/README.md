@@ -104,6 +104,16 @@ Set `MM_REQUIRE_SOCIETY_SCOPE=true` to make `x-society-id` mandatory on society 
 * **Data residency:** all state lives in the Postgres and TigerBeetle volumes on the
   `australiaeast` VM; the module calls no external services.
 
+## Caching
+
+Account and society metadata sit behind in-process write-through caches (`internal/cache`,
+`internal/service/cached_stores.go`): every payment validates 2-4 account rows, but those rows only
+change on create and archive. Writes go to Postgres first and then update memory; misses read
+Postgres, and concurrent misses for the same row share one query. Postgres remains the source of
+truth (nothing is persisted by the cache), not-found results are never cached, and bank details
+are never cached because every read must be audited. The world account and liquidity pools are
+loaded at startup. The caches assume a single `money_module` process.
+
 ### gRPC Status Codes (Transfer & Query Routes)
 * **`InvalidArgument`**: Malformed/non-16-byte UUID, zero amount, identical payer & payee, or wrong account type (e.g. passing a budget where a real account is expected).
 * **`NotFound`**: Account, budget, payer, or payee does not exist in Postgres.

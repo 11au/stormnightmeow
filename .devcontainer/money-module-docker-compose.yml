@@ -40,6 +40,8 @@ services:
     ports:
       - "6767:6767"
     environment:
+      MM_BANK_ENCRYPTION_KEY: "${MM_BANK_ENCRYPTION_KEY:-}"
+      MM_REQUIRE_SOCIETY_SCOPE: "${MM_REQUIRE_SOCIETY_SCOPE:-false}"
       MM_DATABASE_URL: "postgres://postgres:password@warchest-postgres-mm:5432/money_module?sslmode=disable"
       TIGERBEETLE_ADDRESS: "warchest-tigerbeetle:3000"
       MM_PORT: 6767
