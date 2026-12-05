@@ -160,6 +160,19 @@ func TestSocietyTransfers(t *testing.T) {
 		t.Fatalf("unexpected filter flags %d", tbClient.lastAccountFilter.Flags)
 	}
 
+	queried := map[tb.Uint128]bool{}
+	for _, f := range tbClient.accountFilters {
+		queried[f.AccountID] = true
+	}
+	if len(queried) != 2 || !queried[tb.BytesToUint128(testUUID(1))] || !queried[tb.BytesToUint128(testUUID(2))] {
+		t.Fatalf("expected one lookup per society account, got %d", len(tbClient.accountFilters))
+	}
+
+	failing := &SocietyService{Store: store, Tb: &fakeTBClient{accountTransfersErr: errors.New("tb down")}}
+	if _, err := failing.Transfers(context.Background(), id); err == nil {
+		t.Fatal("a failed lookup must fail the request")
+	}
+
 	if _, err := svc.Transfers(scopedCtx(testUUID(0x51)), id); !errors.Is(err, ErrSocietyNotFound) {
 		t.Fatalf("foreign transfers: expected ErrSocietyNotFound, got %v", err)
 	}

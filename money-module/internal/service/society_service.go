@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -20,6 +21,9 @@ const (
 	// societyTransfersLimit caps one GetSocietyTransfers response; the
 	// newest transfers are returned first.
 	societyTransfersLimit = 1000
+	// maxConcurrentAccountLookups bounds goroutines per request; the client
+	// batches whatever is in flight together.
+	maxConcurrentAccountLookups = 64
 )
 
 // SocietyStore is the persistence the society service needs.
@@ -126,21 +130,13 @@ func (s *SocietyService) Transfers(ctx context.Context, id [16]byte) ([]tb.Trans
 		return nil, err
 	}
 
+	batches, err := s.fetchAccountTransfers(ctx, accountIDs)
+	if err != nil {
+		return nil, err
+	}
 	seen := make(map[tb.Uint128]struct{})
 	var transfers []tb.Transfer
-	for _, accountID := range accountIDs {
-		batch, err := s.Tb.GetAccountTransfers(tb.AccountFilter{
-			AccountID: tb.BytesToUint128(accountID),
-			Limit:     societyTransfersLimit,
-			Flags: tb.AccountFilterFlags{
-				Debits:   true,
-				Credits:  true,
-				Reversed: true,
-			}.ToUint32(),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("fetch society transfers: %w", err)
-		}
+	for _, batch := range batches {
 		for _, t := range batch {
 			if _, dup := seen[t.ID]; dup {
 				continue
@@ -160,6 +156,50 @@ func (s *SocietyService) Transfers(ctx context.Context, id [16]byte) ([]tb.Trans
 	recordOutcome(ctx, s.Store, newAuditEntry(caller, actionSocietyTransfers,
 		resourceSociety, id, id, true, repository.OutcomeSuccess))
 	return transfers, nil
+}
+
+// fetchAccountTransfers queries every account concurrently. The shared
+// TigerBeetle client merges concurrent calls into a single request
+// (multi-batching), so a society with many accounts costs roughly one round
+// trip instead of one per account. Results keep the order of accountIDs.
+func (s *SocietyService) fetchAccountTransfers(
+	ctx context.Context,
+	accountIDs [][16]byte,
+) ([][]tb.Transfer, error) {
+	results := make([][]tb.Transfer, len(accountIDs))
+	errs := make([]error, len(accountIDs))
+	inFlight := make(chan struct{}, maxConcurrentAccountLookups)
+	var wg sync.WaitGroup
+
+	for i, accountID := range accountIDs {
+		if err := ctx.Err(); err != nil {
+			wg.Wait()
+			return nil, err
+		}
+		inFlight <- struct{}{}
+		wg.Add(1)
+		go func(i int, accountID [16]byte) {
+			defer func() {
+				<-inFlight
+				wg.Done()
+			}()
+			results[i], errs[i] = s.Tb.GetAccountTransfers(tb.AccountFilter{
+				AccountID: tb.BytesToUint128(accountID),
+				Limit:     societyTransfersLimit,
+				Flags: tb.AccountFilterFlags{
+					Debits:   true,
+					Credits:  true,
+					Reversed: true,
+				}.ToUint32(),
+			})
+		}(i, accountID)
+	}
+	wg.Wait()
+
+	if err := errors.Join(errs...); err != nil {
+		return nil, fmt.Errorf("fetch society transfers: %w", err)
+	}
+	return results, nil
 }
 
 // authorize checks a scoped caller is acting on its own society. Other

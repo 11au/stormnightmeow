@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -97,7 +98,9 @@ type fakeTBClient struct {
 
 	accountTransfersRes []tb.Transfer
 	accountTransfersErr error
+	mu                  sync.Mutex // GetAccountTransfers may be called concurrently
 	lastAccountFilter   tb.AccountFilter
+	accountFilters      []tb.AccountFilter
 }
 
 func (f *fakeTBClient) CreateAccounts(
@@ -123,7 +126,10 @@ func (f *fakeTBClient) CreateTransfers(
 func (f *fakeTBClient) GetAccountTransfers(
 	filter tb.AccountFilter,
 ) ([]tb.Transfer, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastAccountFilter = filter
+	f.accountFilters = append(f.accountFilters, filter)
 	if f.accountTransfersErr != nil {
 		return nil, f.accountTransfersErr
 	}
