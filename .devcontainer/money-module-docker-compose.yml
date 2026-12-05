@@ -39,6 +39,8 @@ services:
       dockerfile: money-module/Dockerfile
     ports:
       - "6767:6767"
+    env_file:
+      - ./secrets/bank.env
     environment:
       MM_BANK_ENCRYPTION_KEY: "${MM_BANK_ENCRYPTION_KEY:-}"
       MM_REQUIRE_SOCIETY_SCOPE: "${MM_REQUIRE_SOCIETY_SCOPE:-false}"

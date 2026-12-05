@@ -106,7 +106,6 @@ func main() {
 	if dbURL == "" {
 		log.Fatal("MM_DATABASE_URL environment variable is required")
 	}
-
 	dbPool, err := pgxpool.New(initCtx, dbURL)
 	if err != nil {
 		log.Fatalf("Failed to initialise Postgres Pool: %v", err)
