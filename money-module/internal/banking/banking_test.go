@@ -12,12 +12,12 @@ func TestParseValid(t *testing.T) {
 		bsb, account, holder    string
 		wantBSB, wantAcct, want string
 	}{
-		{"plain", "062000", "12345678", "Jane Citizen", "062000", "12345678", "Jane Citizen"},
-		{"hyphen bsb", "062-000", "123456", "Jane Citizen", "062000", "123456", "Jane Citizen"},
-		{"spaced bsb", " 062 000 ", "1234 5678", "  UNSW   DevSoc  ", "062000", "12345678", "UNSW DevSoc"},
-		{"nine digits", "733-000", "123-456-789", "O'Brien & Sons Pty. Ltd.", "733000", "123456789", "O'Brien & Sons Pty. Ltd."},
-		{"unicode name", "062000", "123456", "Zoë Nguyễn", "062000", "123456", "Zoë Nguyễn"},
-		{"short digit run in name", "062000", "123456", "Society 2027", "062000", "123456", "Society 2027"},
+		{"plain", "062000", "12345678", "Jane Citizen", "062-000", "12345678", "Jane Citizen"},
+		{"hyphen bsb", "062-000", "123456", "Jane Citizen", "062-000", "123456", "Jane Citizen"},
+		{"spaced bsb", " 062 000 ", "1234 5678", "  UNSW   DevSoc  ", "062-000", "12345678", "UNSW DevSoc"},
+		{"nine digits", "733-000", "123-456-789", "O'Brien & Sons Pty. Ltd.", "733-000", "123456789", "O'Brien & Sons Pty. Ltd."},
+		{"unicode name", "062000", "123456", "Zoë Nguyễn", "062-000", "123456", "Zoë Nguyễn"},
+		{"short digit run in name", "062000", "123456", "Society 2027", "062-000", "123456", "Society 2027"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,6 +120,9 @@ func TestMaskAccountNumber(t *testing.T) {
 
 func TestFormatBSB(t *testing.T) {
 	if got := FormatBSB("062000"); got != "062-000" {
-		t.Fatalf("FormatBSB = %s", got)
+		t.Fatalf("FormatBSB(062000) = %s", got)
+	}
+	if got := FormatBSB("062-000"); got != "062-000" {
+		t.Fatalf("FormatBSB(062-000) = %s", got)
 	}
 }

@@ -48,7 +48,7 @@ var ErrCardData = errors.New(
 
 // Details is a validated, normalised set of bank details.
 type Details struct {
-	BSB               string // 6 digits, no separator
+	BSB               string // "NNN-NNN"
 	AccountNumber     string // 6-9 digits
 	AccountHolderName string // trimmed, single-spaced
 }
@@ -86,7 +86,7 @@ func Parse(bsb, accountNumber, holderName string) (Details, error) {
 	}, nil
 }
 
-// NormalizeBSB accepts "062000", "062-000" or "062 000" and returns "062000".
+// NormalizeBSB accepts "062000", "062-000" or "062 000" and returns "062-000".
 func NormalizeBSB(raw string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -99,7 +99,7 @@ func NormalizeBSB(raw string) (string, error) {
 	if digits == "000000" {
 		return "", &ValidationError{FieldBSB, "is not a valid BSB"}
 	}
-	return digits, nil
+	return FormatBSB(digits), nil
 }
 
 // NormalizeAccountNumber accepts digits with optional single spaces or
@@ -160,7 +160,8 @@ func NormalizeHolderName(raw string) (string, error) {
 	return name, nil
 }
 
-// FormatBSB renders a normalised BSB as "NNN-NNN".
+// FormatBSB renders a BSB as "NNN-NNN". Already-formatted values are returned
+// unchanged, keeping reads backwards-compatible with legacy 6-digit records.
 func FormatBSB(bsb string) string {
 	if len(bsb) != 6 {
 		return bsb

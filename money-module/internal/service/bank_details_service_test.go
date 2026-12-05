@@ -140,12 +140,19 @@ func TestBankDetailsCreateEncryptsAndMasks(t *testing.T) {
 	}
 
 	row := store.rows[bankAccountID]
-	for _, plain := range []string{"062000", "12345678", "Jane Citizen"} {
+	for _, plain := range []string{"062-000", "062000", "12345678", "Jane Citizen"} {
 		for _, col := range [][]byte{row.BSB, row.AccountNumber, row.AccountHolderName} {
 			if bytes.Contains(col, []byte(plain)) {
 				t.Fatalf("stored column contains plaintext %q", plain)
 			}
 		}
+	}
+	storedBSB, err := svc.Cipher.OpenString(row.BSB, columnAAD("bsb", bankAccountID))
+	if err != nil {
+		t.Fatalf("decrypt stored bsb: %v", err)
+	}
+	if storedBSB != "062-000" {
+		t.Fatalf("stored bsb = %q, want %q", storedBSB, "062-000")
 	}
 	if row.MaskedAccountNumber != "****5678" {
 		t.Fatalf("masked column = %q", row.MaskedAccountNumber)
@@ -349,5 +356,38 @@ func TestBankDetailsPurgeAllowedOnArchivedAccount(t *testing.T) {
 	store.scopes[bankAccountID] = scope
 	if err := svc.Purge(ctx, bankAccountID); err != nil {
 		t.Fatalf("erasure must work on archived accounts: %v", err)
+	}
+}
+
+func TestBankDetailsStoresBSBWithSeparatorAndReadsLegacy(t *testing.T) {
+	svc, store := newBankService(t)
+	ctx := scopedCtx(bankSociety)
+
+	if _, err := svc.Create(ctx, bankAccountID, "062000", "12345678", "Jane"); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	storedBSB, err := svc.Cipher.OpenString(store.rows[bankAccountID].BSB, columnAAD("bsb", bankAccountID))
+	if err != nil {
+		t.Fatalf("decrypt stored bsb: %v", err)
+	}
+	if storedBSB != "062-000" {
+		t.Fatalf("stored bsb = %q, want %q", storedBSB, "062-000")
+	}
+
+	// Legacy row encrypted before the separator was stored.
+	legacyBSB, err := svc.Cipher.SealString("062000", columnAAD("bsb", bankAccountID))
+	if err != nil {
+		t.Fatalf("seal legacy bsb: %v", err)
+	}
+	row := store.rows[bankAccountID]
+	row.BSB = legacyBSB
+	store.rows[bankAccountID] = row
+
+	got, err := svc.Read(ctx, bankAccountID)
+	if err != nil {
+		t.Fatalf("Read legacy: %v", err)
+	}
+	if got.BSB != "062-000" {
+		t.Fatalf("Read legacy bsb = %q, want %q", got.BSB, "062-000")
 	}
 }
