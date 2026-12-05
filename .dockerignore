@@ -1,0 +1,17 @@
+# Ignore all node_modules (each Dockerfile installs its own)
+**/node_modules
+
+# Git
+.git
+.gitignore
+
+# IDE / editor
+.cursor
+.vscode
+**/.DS_Store
+
+# Build artifacts
+frontend/dist
+
+# Misc
+*.md
